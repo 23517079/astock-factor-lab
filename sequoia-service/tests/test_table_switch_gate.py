@@ -298,7 +298,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     real_sources = load_real_sources()
     passed, findings = case_gate_current_state()
     case_whitelist_explicit()
-    case_meta_tests(real_sources)
+    case_meta_tests(real_sources, expect_green=args.expect_green)
 
     print("\n========================================")
     print("门禁状态：%s（%d 处裸表加载点）"
