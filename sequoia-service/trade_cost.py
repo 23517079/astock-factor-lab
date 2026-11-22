@@ -226,7 +226,9 @@ def profile_payload(profile: str = "a_share", multiplier: float = 1.0,
         "assumedPositionNotional": float(notional),
         "minCommissionBinding": bool(
             min_commission_shortfall(notional, profile, m) > 0),
-        "priceAdjust": "qfq",
+        # §7.1 契约的 cost 段展示标签，零计算用途（全仓无读取者）。
+        # 价格口径已由腾讯 qfq 切到 baostock hfq（后复权）：净收益按 hfq 价算。
+        "priceAdjust": "hfq",
         "sources": list(p["sources"]),
         "label": str(p["label"]),
         "assumption": bool(p["assumption"]),

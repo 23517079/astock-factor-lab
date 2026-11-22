@@ -368,8 +368,10 @@ class Handler(BaseHTTPRequestHandler):
                             (c,)).fetchone()
                         if r:
                             rows.append({"code": c, "date": r[0], "close": float(r[1])})
+                # 口径提示：本接口读 stock_daily（价格修复后为 baostock 原始价/未复权），
+                # 计算价在 stock_daily_adj（hfq）。旧文案"腾讯前复权"已不成立，勿回填。
                 self._send(200, {"ok": True, "rows": rows,
-                                 "source": "本地SQLite（腾讯前复权）", "count": len(rows)})
+                                 "source": "本地SQLite（baostock 原始价/未复权）", "count": len(rows)})
             except Exception as e:
                 self._send(200, {"ok": False, "rows": [], "message": str(e)})
         elif path == "/api/bs/quota":
