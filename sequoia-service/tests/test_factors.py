@@ -155,7 +155,7 @@ tmpdir = tempfile.mkdtemp(prefix="factor_test_")
 db_path = os.path.join(tmpdir, "test.db")
 conn = sqlite3.connect(db_path)
 conn.execute(
-    "CREATE TABLE IF NOT EXISTS stock_daily ("
+    "CREATE TABLE IF NOT EXISTS stock_daily_adj ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, date TEXT, "
     "open REAL, high REAL, low REAL, close REAL, volume REAL, turnover REAL, "
     "UNIQUE(symbol,date))"
@@ -166,7 +166,7 @@ for i, (seed, sym) in enumerate([(101, "000001"), (102, "000002"), (103, "600000
     frames.append(f)
 all_df = pd.concat(frames, ignore_index=True)
 conn.executemany(
-    "INSERT OR REPLACE INTO stock_daily(symbol,date,open,high,low,close,volume,turnover) "
+    "INSERT OR REPLACE INTO stock_daily_adj(symbol,date,open,high,low,close,volume,turnover) "
     "VALUES(?,?,?,?,?,?,?,?)",
     [(r.symbol, r.date, r.open, r.high, r.low, r.close, r.volume, r.turnover)
      for r in all_df.itertuples(index=False)],
