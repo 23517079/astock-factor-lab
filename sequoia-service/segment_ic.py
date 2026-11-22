@@ -116,110 +116,122 @@ def main() -> int:
     ap.add_argument("--out", default="data/segment_ic.json")
     ap.add_argument("--db", default=DB)
     args = ap.parse_args()
+    # T13 穿库修复：独立 CLI 必须跟随 --db。没有这层绑定时，`--db <临时库>`
+    # 只换了主库，产物仍按模块常量写进生产 data/ —— 临时库的结论会覆盖真结论。
+    # bind 放在 try 之外：fail-closed 抛错时没有 token 可还，塞进 try 只会误导。
+    # 本脚本正是 `EFA.SEG` 的产出者，写错会让分板块体检读到旧数。
+    import io_bindings
+    _default_out = "data/segment_ic.json"   # bind 前抓出厂默认（相对路径）
+    tok = io_bindings.bind_for_db(args.db)
+    try:
+        if args.out == _default_out:
+            args.out = io_bindings.resolve_out(args.db, _default_out)
 
-    if args.horizon < 1:
-        print("--horizon 必须 >= 1")
-        return 1
-    if args.all:
-        names = all_names()
-    else:
-        names = [s.strip() for s in args.factors.split(",") if s.strip()] or DEFAULT_FACTORS
-    for n in names:
-        get_factor(n)
+        if args.horizon < 1:
+            print("--horizon 必须 >= 1")
+            return 1
+        if args.all:
+            names = all_names()
+        else:
+            names = [s.strip() for s in args.factors.split(",") if s.strip()] or DEFAULT_FACTORS
+        for n in names:
+            get_factor(n)
 
-    conn = sqlite3.connect(args.db)
-    seg_syms = load_segment_symbols(conn)
-    allx = sorted({s for v in seg_syms.values() for s in v})
-    print("板块规模：", {k: len(v) for k, v in seg_syms.items()})
-    print(f"合计 {len(allx)} 只 / 因子 {len(names)} 个 / horizon={args.horizon} / entry={args.entry}\n")
+        conn = sqlite3.connect(args.db)
+        seg_syms = load_segment_symbols(conn)
+        allx = sorted({s for v in seg_syms.values() for s in v})
+        print("板块规模：", {k: len(v) for k, v in seg_syms.items()})
+        print(f"合计 {len(allx)} 只 / 因子 {len(names)} 个 / horizon={args.horizon} / entry={args.entry}\n")
 
-    t0 = time.time()
-    pools_all = {"全市场": allx, **seg_syms}
-    fwd_by_pool = prepare_forward(conn, pools_all, args.horizon, args.entry)
-    print(f"未来收益标签已就绪（{time.time() - t0:.0f}s），开始逐因子计算\n")
+        t0 = time.time()
+        pools_all = {"全市场": allx, **seg_syms}
+        fwd_by_pool = prepare_forward(conn, pools_all, args.horizon, args.entry)
+        print(f"未来收益标签已就绪（{time.time() - t0:.0f}s），开始逐因子计算\n")
 
-    payload = {
-        "meta": {
-            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "horizon": args.horizon,
-            "entry": args.entry,
-            "min_stocks": args.min_stocks,
-            "segments": {k: len(v) for k, v in seg_syms.items()},
-            "n_symbols": len(allx),
-            "factors": names,
-        },
-        "rows": [],
-    }
-
-    hdr = f"{'因子':<16}{'池':<8}{'IC均值':>10}{'t_NW':>9}{'天数':>7}"
-    print(hdr)
-    print("-" * len(hdr))
-
-    for f in names:
-        panel_all = fe.load_panel_wide(conn, f)  # 全市场一次
-        if panel_all.empty:
-            print(f"{f:<16}面板为空，跳过")
-            continue
-        for pool_name in ["全市场"] + list(seg_syms.keys()):
-            fwd = fwd_by_pool.get(pool_name)
-            if fwd is None:
-                continue
-            if pool_name == "全市场":
-                panel = panel_all
-            else:
-                cols = [c for c in seg_syms[pool_name] if c in panel_all.columns]
-                if len(cols) < args.min_stocks:
-                    continue
-                panel = panel_all[cols]
-            r = ic_one(panel, fwd, args.horizon, args.min_stocks)
-            if r is None:
-                print(f"{f:<16}{pool_name:<8}{'样本不足':>10}")
-                continue
-            r.update({"factor": f, "pool": pool_name,
-                      "direction": get_factor(f)["direction"],
-                      "n_symbols": int(panel.shape[1])})
-            payload["rows"].append(r)
-            tnw = f"{r['t_nw']:+.2f}" if r["t_nw"] is not None else "-"
-            print(f"{f:<16}{pool_name:<8}{r['ic_mean']:>+10.4f}{tnw:>9}{r['n_days']:>7}")
-
-        rs = [x for x in payload["rows"] if x["factor"] == f and x["pool"] != "全市场"]
-        if rs:
-            signs = {1 if x["ic_mean"] > 0 else -1 for x in rs}
-            sig = [x for x in rs if x["t_nw"] is not None and abs(x["t_nw"]) >= 2]
-            verdict = (f"符号一致（{len(sig)}/{len(rs)} 个板块显著）" if len(signs) == 1
-                       else f"符号不一致（{len(signs)} 种方向）")
-            print(f"{'':16}-> {verdict}")
-        print()
-
-    print("=" * 72)
-    print("稳健性汇总（符号一致性 + 显著板块数；判定以 NW t 为准）")
-    print("=" * 72)
-    summary = []
-    for f in names:
-        rs = [x for x in payload["rows"] if x["factor"] == f and x["pool"] != "全市场"]
-        if not rs:
-            continue
-        signs = {1 if x["ic_mean"] > 0 else -1 for x in rs}
-        sig_pools = [x["pool"] for x in rs if x["t_nw"] is not None and abs(x["t_nw"]) >= 2]
-        s = {
-            "factor": f,
-            "direction": get_factor(f)["direction"],
-            "sign_consistent": len(signs) == 1,
-            "n_significant": len(sig_pools),
-            "significant_pools": sig_pools,
+        payload = {
+            "meta": {
+                "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "horizon": args.horizon,
+                "entry": args.entry,
+                "min_stocks": args.min_stocks,
+                "segments": {k: len(v) for k, v in seg_syms.items()},
+                "n_symbols": len(allx),
+                "factors": names,
+            },
+            "rows": [],
         }
-        summary.append(s)
-        flag = ("稳健" if len(signs) == 1 and len(sig_pools) >= 3
-                else ("板块依赖" if len(signs) > 1 else "证据弱"))
-        print(f"{f:<16}{flag:<10}显著 {len(sig_pools)}/{len(rs)}  {','.join(sig_pools) or '-'}")
 
-    payload["summary"] = summary
-    payload["elapsed_sec"] = round(time.time() - t0, 1)
-    with open(args.out, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    print(f"\n耗时 {payload['elapsed_sec']}s -> {args.out}")
-    print("提醒：板块内样本更小，t 值更易受噪声影响；符号不一致比不显著更值得警惕。")
-    return 0
+        hdr = f"{'因子':<16}{'池':<8}{'IC均值':>10}{'t_NW':>9}{'天数':>7}"
+        print(hdr)
+        print("-" * len(hdr))
+
+        for f in names:
+            panel_all = fe.load_panel_wide(conn, f)  # 全市场一次
+            if panel_all.empty:
+                print(f"{f:<16}面板为空，跳过")
+                continue
+            for pool_name in ["全市场"] + list(seg_syms.keys()):
+                fwd = fwd_by_pool.get(pool_name)
+                if fwd is None:
+                    continue
+                if pool_name == "全市场":
+                    panel = panel_all
+                else:
+                    cols = [c for c in seg_syms[pool_name] if c in panel_all.columns]
+                    if len(cols) < args.min_stocks:
+                        continue
+                    panel = panel_all[cols]
+                r = ic_one(panel, fwd, args.horizon, args.min_stocks)
+                if r is None:
+                    print(f"{f:<16}{pool_name:<8}{'样本不足':>10}")
+                    continue
+                r.update({"factor": f, "pool": pool_name,
+                          "direction": get_factor(f)["direction"],
+                          "n_symbols": int(panel.shape[1])})
+                payload["rows"].append(r)
+                tnw = f"{r['t_nw']:+.2f}" if r["t_nw"] is not None else "-"
+                print(f"{f:<16}{pool_name:<8}{r['ic_mean']:>+10.4f}{tnw:>9}{r['n_days']:>7}")
+
+            rs = [x for x in payload["rows"] if x["factor"] == f and x["pool"] != "全市场"]
+            if rs:
+                signs = {1 if x["ic_mean"] > 0 else -1 for x in rs}
+                sig = [x for x in rs if x["t_nw"] is not None and abs(x["t_nw"]) >= 2]
+                verdict = (f"符号一致（{len(sig)}/{len(rs)} 个板块显著）" if len(signs) == 1
+                           else f"符号不一致（{len(signs)} 种方向）")
+                print(f"{'':16}-> {verdict}")
+            print()
+
+        print("=" * 72)
+        print("稳健性汇总（符号一致性 + 显著板块数；判定以 NW t 为准）")
+        print("=" * 72)
+        summary = []
+        for f in names:
+            rs = [x for x in payload["rows"] if x["factor"] == f and x["pool"] != "全市场"]
+            if not rs:
+                continue
+            signs = {1 if x["ic_mean"] > 0 else -1 for x in rs}
+            sig_pools = [x["pool"] for x in rs if x["t_nw"] is not None and abs(x["t_nw"]) >= 2]
+            s = {
+                "factor": f,
+                "direction": get_factor(f)["direction"],
+                "sign_consistent": len(signs) == 1,
+                "n_significant": len(sig_pools),
+                "significant_pools": sig_pools,
+            }
+            summary.append(s)
+            flag = ("稳健" if len(signs) == 1 and len(sig_pools) >= 3
+                    else ("板块依赖" if len(signs) > 1 else "证据弱"))
+            print(f"{f:<16}{flag:<10}显著 {len(sig_pools)}/{len(rs)}  {','.join(sig_pools) or '-'}")
+
+        payload["summary"] = summary
+        payload["elapsed_sec"] = round(time.time() - t0, 1)
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        print(f"\n耗时 {payload['elapsed_sec']}s -> {args.out}")
+        print("提醒：板块内样本更小，t 值更易受噪声影响；符号不一致比不显著更值得警惕。")
+        return 0
+    finally:
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

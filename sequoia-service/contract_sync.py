@@ -92,9 +92,30 @@ def _same_contract(a: Any, b: Any) -> bool:
     return ka == kb
 
 
+def _outcome_section(conn: Any, fresh: Dict[str, Any],
+                     min_samples: Optional[int] = None,
+                     unable_limit: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """T11：从账本派生统计段；没有账本表/统计异常时返回 None（不写段、不阻断）。"""
+    try:
+        import outcome_ledger as OL
+        kwargs = {}
+        if min_samples is not None:
+            kwargs["min_samples"] = int(min_samples)
+        if unable_limit is not None:
+            kwargs["unable_limit"] = float(unable_limit)
+        stats = OL.outcome_stats(conn, **kwargs)
+        stats["asOf"] = str((fresh or {}).get("dataThrough") or "")
+        return stats
+    except Exception:                              # noqa: BLE001 — 统计不该阻断产物回填
+        return None
+
+
 def backfill(conn: Any, paths: Sequence[str],
              factor_time: str = freshness.DEFAULT_FACTOR_TIME,
-             verbose: bool = False) -> Dict[str, Any]:
+             verbose: bool = False,
+             with_outcome: bool = True,
+             outcome_min_samples: Optional[int] = None,
+             outcome_unable_limit: Optional[float] = None) -> Dict[str, Any]:
     """把**本轮结算结果**回写进产物的契约字段。
 
     Args:
@@ -109,14 +130,22 @@ def backfill(conn: Any, paths: Sequence[str],
     """
     if conn is None:
         return {"ok": False, "reason": "没有数据库连接，无法重算新鲜度",
-                "freshness": {}, "patched": [], "unchanged": [], "missing": []}
+                "freshness": {}, "outcomeStats": False,
+                "patched": [], "unchanged": [], "missing": []}
     try:
         # ⚠ 必须是 compute()，不能是 cached()（见模块 docstring 的坑 1）。
         fresh = freshness.compute(conn, factor_time=factor_time)
     except Exception as exc:                       # noqa: BLE001 — 回填不该阻断结算
         return {"ok": False,
                 "reason": "新鲜度重算失败：%s: %s" % (type(exc).__name__, str(exc)[:100]),
-                "freshness": {}, "patched": [], "unchanged": [], "missing": []}
+                "freshness": {}, "outcomeStats": False,
+                "patched": [], "unchanged": [], "missing": []}
+
+    # T11：账本在 step8 已结算完，这里读到的是最新统计。
+    # 它是**派生只读结果**，不参与打分、不进绿灯；异常时整段不写，产物其余字段完好。
+    outcome_section = (_outcome_section(conn, fresh, outcome_min_samples,
+                                        outcome_unable_limit)
+                       if with_outcome else None)
 
     patched: List[str] = []
     unchanged: List[str] = []
@@ -136,6 +165,9 @@ def backfill(conn: Any, paths: Sequence[str],
         if not _same_contract(payload.get("freshness"), fresh):
             payload["freshness"] = fresh
             changed = True
+        if outcome_section is not None and payload.get("outcomeStats") != outcome_section:
+            payload["outcomeStats"] = outcome_section
+            changed = True
         if changed:
             try:
                 _write_json_atomic(path, payload)
@@ -152,6 +184,7 @@ def backfill(conn: Any, paths: Sequence[str],
               % (len(patched), len(unchanged),
                  ("、%d 个不存在" % len(missing)) if missing else ""), flush=True)
     return {"ok": True, "reason": None, "freshness": fresh,
+            "outcomeStats": bool(outcome_section),
             "patched": patched, "unchanged": unchanged, "missing": missing}
 
 
@@ -168,17 +201,29 @@ def main(argv: Optional[Any] = None) -> int:
         os.path.abspath(__file__)), "data", "sequoia_v2.db"))
     ap.add_argument("--factor-time", default=freshness.DEFAULT_FACTOR_TIME)
     args = ap.parse_args(argv)
-
-    conn = sqlite3.connect(args.db, timeout=120)
+    # T13 穿库修复：独立 CLI 必须跟随 --db。没有这层绑定时，`--db <临时库>`
+    # 只换了主库，产物仍按模块常量写进生产 data/ —— 临时库的结论会覆盖真结论。
+    # bind 放在 try 之外：fail-closed 抛错时没有 token 可还，塞进 try 只会误导。
+    # pipeline 内部是直接调 backfill()（run_factor_pipeline.py:980），那里的模块
+    # 常量早被 io 绑定 swap 过，不走 main()，本改动不影响那条路径。
+    import io_bindings
+    _default_targets = (FS.OUT, EFA.OUT)   # bind 之前抓「出厂默认」用于比对
+    tok = io_bindings.bind_for_db(args.db)
     try:
-        res = backfill(conn, [FS.OUT, EFA.OUT], factor_time=args.factor_time,
-                       verbose=True)
+        _targets = [io_bindings.resolve_out(args.db, p) for p in _default_targets]
+
+        conn = sqlite3.connect(args.db, timeout=120)
+        try:
+            res = backfill(conn, _targets, factor_time=args.factor_time,
+                           verbose=True)
+        finally:
+            conn.close()
+        print(json.dumps({k: res.get(k) for k in ("ok", "reason", "patched", "unchanged",
+                                                  "missing")},
+                         ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
     finally:
-        conn.close()
-    print(json.dumps({k: res.get(k) for k in ("ok", "reason", "patched", "unchanged",
-                                              "missing")},
-                     ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

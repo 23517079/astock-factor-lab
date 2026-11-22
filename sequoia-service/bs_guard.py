@@ -36,6 +36,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 允许用环境变量指向别处，便于测试时不污染真实额度文件
 QUOTA_PATH = os.environ.get("BS_QUOTA_PATH") or os.path.join(HERE, "data", "bs_quota.json")
 
+# 写生产声明（供 tests/isolation_scan.py 默认拒绝校验；理由必须说明"为何不能隔离"）
+__WRITE_PROD__ = (
+    ("save", "QUOTA_PATH",
+     "baostock 配额缓存：BS_QUOTA_PATH 未设时写 data/bs_quota.json；本模块无 --db 形参、"
+     "不在 pipeline 调用图内，按设计写生产（可由 BS_QUOTA_PATH 覆盖）"),
+)
+
 DAILY_LIMIT = 50000          # 官方硬限制
 SAFE_LIMIT = 42000           # 自留 16% 余量：官方统计口径可能比我们宽（重试/登录也算）
 MIN_INTERVAL = 0.2           # 每次请求之间至少 0.2s → 峰值 5 次/秒，全市场 5030 只约 17 分钟

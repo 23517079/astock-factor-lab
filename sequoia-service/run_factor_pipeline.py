@@ -52,11 +52,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -64,13 +65,42 @@ if HERE not in sys.path:
 
 import factor_run as FR                        # noqa: E402
 import factor_ts as TS                         # noqa: E402
+import io_bindings                             # noqa: E402 — 穿库隔离统一实现（P0）
 import panel_cache as PC                       # noqa: E402
 import panel_incr as PI                        # noqa: E402
 import rolling_eval as RE                      # noqa: E402
 import sched_time                              # noqa: E402
+import outcome_ledger as OL                    # noqa: E402 — T11 事后记账（非阻断）
 from factors import registry                   # noqa: E402
 
 DB = os.path.join(HERE, "data", "sequoia_v2.db")
+
+
+# ────────────────────────────────────────────────────────────
+# 运行级 IO 隔离（P0 2026-11-19）：db=<临时库> 时所有产物跟随 db
+# ────────────────────────────────────────────────────────────
+# 病根：pipeline 过去只有 sqlite 主库用了形参 `db`，其余写盘点各有「模块常量 /
+# 环境变量」默认值，全部指向生产 data/。任何「只改 db」的探针，产物JSON
+# 与 panel_cache 都会穿进生产目录，且写出来的文件格式完全合法 —— 事后极难发现。
+# 2026-11-19 就因此把 24 个生产 npy 写坏成 (1,1) 零数组。
+#
+# 修法：run 入口统一把「仍指向生产默认」的路径改到 db 同级目录，退出时还原。
+# 具体实现已抽到 io_bindings.py（供各模块独立 CLI 复用，见 T12 缺口 2）。
+# 这三个名字**必须保留**在 run_factor_pipeline.py ——
+# tests/test_ledger_isolation.py 的源码护栏按这三个名字扫写盘点，改名会空壳化。
+def _run_io_bindings(db: str) -> Tuple[List[Tuple[str, Any, Any, str]], Any]:
+    """计算本次 run 的路径绑定（转发 io_bindings；prod_db=本模块 DB 以支持哨兵）。"""
+    return io_bindings.run_io_bindings(db, prod_db=DB)
+
+
+def _apply_run_io_bindings(swaps: List[Tuple[str, Any, Any, str]]) -> None:
+    io_bindings.apply_run_io_bindings(swaps)
+
+
+def _restore_run_io_bindings(swaps: List[Tuple[str, Any, Any, str]],
+                             pc_token: Any) -> None:
+    io_bindings.restore_run_io_bindings(swaps, pc_token)
+
 
 # 口径常量（共享知识第 5 条：全部走配置，并写进 JSON 供页面展示）
 # R1：min_stocks 统一取 100，不复用存档的 30 口径（§3 决策 9）
@@ -89,10 +119,17 @@ DEFAULTS: Dict[str, Any] = {
     "factorTime": "16:10",      # 因子任务时点（T04 会与 scheduler.DEFAULT_CFG 对齐）
     "top": 10,                  # 推荐名单只数
     "weight": "equal",          # 合成分加权方式（等权最不容易过拟合）
+    # ── T11 事后记账 + 样本门槛 ──
+    "outcomeHorizons": list(OL.HORIZONS),
+    "outcomeMinSamples": OL.MIN_SAMPLES,
+    "outcomeUnableLimit": OL.UNABLE_RATE_LIMIT,
+    "outcomeDeadband": OL.DEFAULT_DEADBAND,
+    "roundTripBps": OL.DEFAULT_ROUND_TRIP_BPS,   # 冻结进账本的往返成本（bp）
 }
 
 # 步骤总数（含 finish），只用于日志的 [i/N] 计数
-N_STEPS = 9
+# T11：score 之后插入 ledger（落决策 + 幂等后验），export/finish 顺延
+N_STEPS = 10
 
 
 # ────────────────────────────────────────────────────────────
@@ -481,6 +518,9 @@ def step_score(conn: sqlite3.Connection, rolling: Dict[str, Any],
                           entry=str(config["entry"]),
                           top=int(config.get("top", 10)),
                           weight=str(config.get("weight", "equal")),
+                          # T10a：逐期权重口径从配置读，默认 t_half；
+                          # 显式配 weightMode=equal 可在整条 pipeline 上做等权 A/B
+                          weight_mode=str(config.get("weightMode", FS.WF_WEIGHT_MODE)),
                           recent_filter="inherit", partial=partial,
                           warnings=warnings, verbose=verbose,
                           # 逐期打分的期网格必须与 step_rolling 同一套口径，
@@ -539,7 +579,7 @@ def step_export(conn: sqlite3.Connection, rolling: Dict[str, Any],
                 config: Dict[str, Any], partial: bool = False,
                 warnings: Optional[List[str]] = None,
                 verbose: bool = True) -> Dict[str, Any]:
-    """step 8：导出数据契约（`export_factor_api.export`，写 `data/factor_api.json`）。
+    """step 9：导出数据契约（`export_factor_api.export`，写 `data/factor_api.json`）。
 
     除因子数值外还注入：`evalAsOf`（取 `factor_eval.json` 的 mtime）、
     `dataThrough / lastCalcAt / lastCalcOk / lastCalcError / nextRunAt`、
@@ -568,10 +608,77 @@ def step_export(conn: sqlite3.Connection, rolling: Dict[str, Any],
            "rollingPeriods": res.get("rollingPeriods"),
            "elapsed": round(time.time() - t0, 2)}
     if verbose:
-        print("[8/%d export] %d 个因子 / %d 对高相关 → %s（evalAsOf=%s）"
+        print("[9/%d export] %d 个因子 / %d 对高相关 → %s（evalAsOf=%s）"
               % (N_STEPS, out["factors"], out["pairs"], out["out"], out["evalAsOf"]),
               flush=True)
     return out
+
+
+# ────────────────────────────────────────────────────────────
+# step 7b：回测质量评分（诊断工具，非阻断）
+# ────────────────────────────────────────────────────────────
+def step_grade(score: Dict[str, Any], warnings: Optional[List[str]] = None,
+               verbose: bool = True) -> Dict[str, Any]:
+    """step 7b：回测质量 5 维 100 分制评分（`backtest_grade.grade`）。
+
+    在 step 7 写完 `factor_score.json` 之后跑：读回那份产物 → 评分 → 把结果写进
+    **同一个 JSON 的顶层 `qualityGrade` 字段**（原子替换，不新增文件）。
+
+    为什么读回文件而不是用 step_score 的返回值：`FS.generate` 只返回摘要
+    （factors / picks / validation / costSensitivity / settlement），而评分要看的
+    `liquidityStress` / `robustness` 只在落盘产物里齐备。读回同一份文件也保证
+    「评的就是页面上那一份」，不会出现「摘要算的」和「产物存的」两份数字。
+
+    **任何失败都必须吞掉并计入 warnings**：评分是诊断工具，不该有能力让整条
+    pipeline 挂掉（与 `step_ledger` 同样的处置）。退出码永不因评分改变。
+    """
+    t0 = time.time()
+    if isinstance(score, dict) and score.get("ok") is False:
+        # 防御性短路：编排里只在 step_score 成功后才调到这里，但万一将来有人
+        # 换了调用顺序，也不该拿一份半成品产物去评分并覆盖它。
+        return {"ok": False, "warning": "score 未成功，跳过评分（不写盘）",
+                "elapsed": 0.0}
+    try:
+        import backtest_grade as BG
+        import factor_score as FS
+        with open(FS.OUT, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        grade_res = BG.grade(payload)
+        payload["qualityGrade"] = grade_res
+        # 用 factor_score 自己的原子写盘函数：indent=2 / ensure_ascii=False /
+        # .tmp → os.replace，与 step7 写出来的格式逐字节同款，避免「同一份产物
+        # 两种排版」。
+        FS._write_json_atomic(FS.OUT, payload)
+    except Exception as exc:                       # noqa: BLE001
+        msg = ("grade: 评分失败 %s: %s（不影响名单与退出码）"
+               % (type(exc).__name__, str(exc)[:120]))
+        if warnings is not None:
+            warnings.append(msg)
+        if verbose:
+            print("！！ %s" % msg, flush=True)
+        return {"ok": False, "warning": msg, "elapsed": round(time.time() - t0, 2)}
+
+    if verbose:
+        print("[7b/%d grade] %s" % (N_STEPS, BG.summarize(grade_res)), flush=True)
+    return {"ok": True,
+            "total": grade_res.get("total"),
+            "verdict": grade_res.get("verdict"),
+            "maxPossible": grade_res.get("maxPossible"),
+            # rawSum 是**陷阱字段**：它不是分数，只是可得分项之和（禁止自行相加）。
+            # 放在这里是为了排查「56/80=70%」这类心算，不用于任何判定。
+            "rawSum": grade_res.get("rawSum"),
+            "missing": list(grade_res.get("missing") or []),
+            "criticalMissing": list(grade_res.get("criticalMissing") or []),
+            "partial": bool(grade_res.get("partial")),
+            # 用到了未定稿口径（当前只有回撤来源未标 equity_curve）
+            "provisional": bool(grade_res.get("provisional")),
+            # 一票否决（回撤 ≥50%）→ 结论直接 abandon、不给总分
+            "vetoes": list(grade_res.get("vetoes") or []),
+            # 结论被压上限时是 {"from","to","reason"}，否则 None。
+            # 它回答的是「分数够 deploy 却只给 refine，为什么」——比总分本身更能
+            # 说明问题在哪（例如 execRealism 门槛未过）。
+            "verdictCapped": grade_res.get("verdictCapped"),
+            "elapsed": round(time.time() - t0, 2)}
 
 
 # ────────────────────────────────────────────────────────────
@@ -579,16 +686,23 @@ def step_export(conn: sqlite3.Connection, rolling: Dict[str, Any],
 # ────────────────────────────────────────────────────────────
 def run_pipeline(db: str = DB, trigger: str = "manual", workers: int = 8,
                  today: Optional[str] = None, dry_run: bool = False,
-                 verbose: bool = True) -> Dict[str, Any]:
+                 verbose: bool = True,
+                 settle_only: bool = False, show_stats: bool = False,
+                 config_override: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """跑一次完整的因子 pipeline。
 
     Returns:
         {"exit": 退出码, "runId", "plan", "compute", "cache", "rolling",
-         "score", "cost", "error"}
+         "score", "ledger", "cost", "error"}
     """
     run_id = time.strftime("%Y%m%dT%H%M%S")
     t0 = time.time()
     config = dict(DEFAULTS)
+    if config_override:
+        config.update(dict(config_override))
+    # --settle：只做后验结算，不再落当日决策；--stats：额外打印账本统计
+    config["settleOnly"] = bool(settle_only)
+    config["showStats"] = bool(show_stats)
 
     # --dry-run 必须零副作用：不抢锁、不写 factor_run.json、不动缓存。
     # 否则一次「只想看看缺口」的操作会把生产的时间源改成「上次运行失败」。
@@ -611,8 +725,23 @@ def run_pipeline(db: str = DB, trigger: str = "manual", workers: int = 8,
             if conn0 is not None:
                 conn0.close()
 
-    lock = FR.acquire_lock(run_id=run_id)
+    # P0 2026-11-19：把「仍指向生产默认」的所有写盘路径绑到 db 同级目录。
+    # 真机 db=DB → bindings 为空（零变化）；探针 db=<临时库> → 全流程产物落临时目录。
+    # T12 缺口 3：绑定可能因 fail-closed（db 落在生产 data/）抛 RuntimeError，
+    # 或 acquire_lock 抛未捕获异常。任一异常都必须先还原绑定、再原样抛出，
+    # 否则会污染同进程后续调用。init 成空值保证「计算阶段就抛」时 restore 是 no-op。
+    io_swaps: List[Tuple[str, Any, Any, str]] = []
+    io_pc_token: Any = None
+    try:
+        io_swaps, io_pc_token = _run_io_bindings(db)
+        _apply_run_io_bindings(io_swaps)
+        lock = FR.acquire_lock(run_id=run_id)
+    except Exception:
+        _restore_run_io_bindings(io_swaps, io_pc_token)
+        raise
+
     if not lock["ok"]:
+        _restore_run_io_bindings(io_swaps, io_pc_token)   # 提前返回也要还原隔离
         if verbose:
             print("[lock] %s" % lock["reason"], flush=True)
         return {"exit": FR.EXIT_LOCKED, "runId": None, "reason": lock["reason"],
@@ -763,7 +892,72 @@ def run_pipeline(db: str = DB, trigger: str = "manual", workers: int = 8,
                 print("！！ %s" % error, flush=True)
             return result
 
-        # ---- step 8 export ----
+        # ---- step 7b grade（回测质量评分；诊断工具，失败不阻断）----
+        # 只给产物加一个顶层字段，不新增文件、不新增写盘点，因此不需要新绑定。
+        phase = "grade"
+        FR.set_phase(phase)
+        result["qualityGrade"] = step_grade(score, warnings=warnings,
+                                            verbose=verbose)
+
+        # ---- step 8 ledger（T11：T 日决策冻结 + 幂等后验；失败不阻断）----
+        # 独立连接 + 独立事务，写账异常只 append warning、exit code 不变。
+        # 唯独前视/基准断言失败（fatal）必须 exit 2 —— 那不是「没数据等下次」，
+        # 是口径被撞穿，报 4 会让真 bug 被调度器当成空跑。
+        phase = "ledger"
+        FR.set_phase(phase)
+        try:
+            axis_dates = TS.panel_dates_fast(conn)
+            as_of = str(axis_dates[-1]) if axis_dates else ""
+            # step_score 刚把这一轮的完整 payload 落盘了；账本读它拿 picks /
+            # weights / factorMeta / evidenceGate，保证冻结的是**同一份**名单。
+            import factor_score as _FS
+            with open(_FS.OUT, encoding="utf-8") as fh:
+                fs_payload = json.load(fh)
+            # T11-QA 隔离护栏：账本 DSN 必须跟随本次 run_pipeline 的 `db`，
+            # **不能用模块常量 DB**。探针/测试用 `db=<临时库>` 跑真链路时，
+            # 价格与账本必须同时落在那个临时库；若这里写死 DB，合成决策会
+            # 穿进生产 decision_ledger（append-only 真相源，污染不可回滚）。
+            # 真机默认 `db=DB`，行为零变化。
+            ledger = OL.step_ledger(
+                db, score, fs_payload, config, as_of, run_id, verbose=verbose)
+        except Exception as exc:                       # noqa: BLE001
+            ledger = {"ok": False, "fatal": False,
+                      "warning": "ledger: 调用失败 %s: %s"
+                                 % (type(exc).__name__, str(exc)[:120])}
+        result["ledger"] = ledger
+        if ledger.get("warning"):
+            warnings.append(str(ledger["warning"]))
+        if ledger.get("fatal"):
+            error = str(ledger["warning"])
+            FR.finish(False, error=error, cost=time.time() - t0,
+                      warnings=warnings,
+                      verify={"coverage": planned.get("coverage"),
+                              "axis": (cache.get("verify") or {}).get("axis"),
+                              "price": bundle.summary(), "ts": ts,
+                              "rolling": roll, "score": score, "ledger": ledger})
+            result.update(exit=FR.EXIT_INVALID, error=error,
+                          cost=round(time.time() - t0, 1),
+                          warnings=list(warnings))
+            if verbose:
+                print("！！ %s" % error, flush=True)
+            return result
+        if bool(config.get("showStats", False)):
+            try:
+                # 同上：账本统计也读本次的 db，隔离探针不得读生产账本。
+                lconn = sqlite3.connect(db, timeout=120)
+                try:
+                    stats = OL.outcome_stats(
+                        lconn, min_samples=int(config["outcomeMinSamples"]),
+                        unable_limit=float(config["outcomeUnableLimit"]))
+                    result["outcomeStats"] = stats.get("overall")
+                finally:
+                    lconn.close()
+            except Exception as exc:                   # noqa: BLE001
+                result["outcomeStats"] = {"note": "读取账本统计失败：%s" % str(exc)[:100]}
+        if verbose and not ledger.get("ok"):
+            print("！！ %s（不改退出码，名单照常）" % ledger["warning"], flush=True)
+
+        # ---- step 9 export ----
         phase = "export"
         FR.set_phase(phase)
         export = step_export(conn, roll, config, partial=bool(warnings),
@@ -782,7 +976,7 @@ def run_pipeline(db: str = DB, trigger: str = "manual", workers: int = 8,
                 print("！！ %s" % error, flush=True)
             return result
 
-        # ---- step 9 finish ----
+        # ---- step 10 finish ----
         phase = "finish"
         axis = dict((cache.get("verify") or {}).get("axis") or {})
         axis["mode"] = "tail"
@@ -860,7 +1054,10 @@ def run_pipeline(db: str = DB, trigger: str = "manual", workers: int = 8,
                 sync = contract_sync.backfill(
                     conn, [_FS.OUT, _EFA.OUT],
                     factor_time=str(config.get("factorTime", "16:10")),
-                    verbose=verbose)
+                    verbose=verbose,
+                    outcome_min_samples=int(config.get("outcomeMinSamples", OL.MIN_SAMPLES)),
+                    outcome_unable_limit=float(config.get(
+                        "outcomeUnableLimit", OL.UNABLE_RATE_LIMIT)))
                 result["contractSync"] = {"ok": bool(sync.get("ok")),
                                           "patched": sync.get("patched") or [],
                                           "reason": sync.get("reason")}
@@ -877,6 +1074,9 @@ def run_pipeline(db: str = DB, trigger: str = "manual", workers: int = 8,
             except Exception:                            # noqa: BLE001
                 pass
         FR.release_lock(lock.get("token"))
+        # 最后一步才还原 IO 绑定：contract_sync / release_lock 都必须用本次
+        # （隔离后的）路径，否则会回写生产或释放错锁。
+        _restore_run_io_bindings(io_swaps, io_pc_token)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -887,12 +1087,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--today", default=None, help="今天（YYYY-MM-DD），限定缺口上界")
     ap.add_argument("--dry-run", action="store_true", help="只做 plan，不写任何东西")
+    ap.add_argument("--settle", action="store_true",
+                    help="账本只做后验结算，不落当日决策（修账/分批回填用）")
+    ap.add_argument("--stats", action="store_true",
+                    help="额外在结果里打印账本样本门槛统计（不进绿灯）")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
     res = run_pipeline(db=args.db, trigger=args.trigger, workers=args.workers,
                        today=args.today, dry_run=args.dry_run,
-                       verbose=not args.quiet)
+                       verbose=not args.quiet,
+                       settle_only=args.settle, show_stats=args.stats)
     if res.get("error") and not args.quiet:
         print("结果：exit=%s error=%s" % (res["exit"], res["error"]), flush=True)
     return int(res.get("exit", FR.EXIT_OK))

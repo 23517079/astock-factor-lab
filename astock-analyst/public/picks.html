@@ -193,11 +193,14 @@
       : '样本仅 ' + (v.n_days || '—') + ' 个交易日、单一市场状态，未跨牛熊；' +
         '退市股不在库中，收益天然偏高。');
     /* 口径必须分两层讲清：IC 只看横截面排序，统一费率是单调变换，
-       所以「扣费前/后 IC 一分不差」是数学事实，不是漏算。真正在成本之后
-       还能站不站得住，看 KPI 里的「扣费后 Top10 年化」与「费用×2 后」。
+       所以「扣费前/后 IC 一分不差」是数学事实，不是漏算。
+       T10c：主判定用分层冲击成本（五分位滑点倍率 3/1.5/1/0.7/0.5，
+       成交额/成交量异常样本按最差档），统一费率只并列展示、不作结论依据。
        滑点没有官方费率，必须直说是假设值。 */
     caveats.push('综合分 IC 仍为毛口径、未扣交易成本与滑点（统一费率不改变横截面排名）；' +
-      '扣费后 Top10 年化与十分组价差已按成本档位计算，滑点为假设值。' +
+      '主判定采用分层冲击成本：按买入日流动性五分位施加不同滑点倍率' +
+      '（3/1.5/1/0.7/0.5），成交额/成交量异常样本按最差档处理；' +
+      '统一费率结果并列展示，不单独作为扣费后有效的证据。滑点为假设值。' +
       '未做行业/市值中性化，名单可能偏某一类股票。');
     document.getElementById('caveatList').innerHTML =
       caveats.map(function (c) { return '<li>' + esc(c) + '</li>'; }).join('');
@@ -222,14 +225,77 @@
     return VERDICT_LABEL[vd] || (vd ? String(vd) : '未计算');
   }
 
+  /* T10c：主判定口径的唯一读取入口。
+     分层冲击成本（liquidityStress）是主判定；统一费率（validation.costed /
+     costSensitivity.doubled）只并列展示。旧版后端没有 liquidityStress 时，
+     hasTiered=false —— 任何"通过"横幅都不许亮，宁可说"未计算"。 */
+  function costBasis(d) {
+    d = d || {};
+    var ls = d.liquidityStress || {};
+    var tc = ls.costed || {};
+    var td = ls.doubled || {};
+    var uc = (d.validation || {}).costed || {};
+    var us = (d.costSensitivity || {}).doubled || {};
+    return {
+      ls: ls, tieredCosted: tc, tieredDoubled: td,
+      uniformCosted: uc, uniformDoubled: us,
+      hasTiered: !!(ls.verdict && tc.verdict && td.verdict &&
+                    isNum(ls.net1) && isNum(ls.net2)),
+      hasUniform: !!(uc.verdict || d.cost)
+    };
+  }
+
+  /* T11：历史命中率卡片。**只读派生统计，绝不参与打分或绿灯判断**。
+     恒定中性色（不套任何 pass/fail 配色），固定带「仅供观察，不构成买卖建议」。
+     字段缺失 / 样本不足时比率显示「—」，绝不拿 0% 冒充「一次都没命中」。
+     T11 QA 拍板：默认渲染 byHorizon['5']（5 日周期）；5d 分组缺失但 overall
+     存在时回退到 overall 并在卡片上标注「全部周期总览」；两者都缺显示「尚未计算」。 */
+  function outcomeCard(d) {
+    var s = (d && d.outcomeStats) || {};
+    var byH = s.byHorizon || {};
+    var o = null;
+    var scope = '';
+    function usable(g) {
+      return !!(g && typeof g === 'object' && (g.status || isNum(g.n)));
+    }
+    if (usable(byH['5'])) {
+      o = byH['5'];
+      scope = '近 5 日 · ';
+    } else if (usable(s.overall)) {
+      o = s.overall;
+      scope = '全部周期总览 · ';
+    }
+    var rate = '—';
+    var note = '尚未计算（后端未产出历史记账统计），仅供观察，不构成买卖建议';
+    if (o) {
+      var status = o.status || 'insufficient';
+      var n = isNum(o.n) ? Number(o.n) : 0;
+      var min = isNum(s.minSamples) ? Number(s.minSamples) : 30;
+      if (status === 'insufficient') {
+        note = scope + '历史样本不足（已结算 ' + n + ' 笔，门槛 ' + min +
+          '），仅供观察，不构成买卖建议';
+      } else if (status === 'observe' || status === 'ok') {
+        rate = isNum(o.hitRate) ? (Number(o.hitRate) * 100).toFixed(1) + '%' : '—';
+        note = scope + (status === 'observe' ? 'unable 率偏高，' :
+          '历史 ' + n + ' 笔结算样本，') + '仅供观察，不构成买卖建议';
+      } else {
+        note = scope + '历史统计状态未知，仅供观察，不构成买卖建议';
+      }
+    }
+    return ['历史命中率', rate, note];
+  }
+
   function renderKpis(d) {
     var v = d.validation || {};
     var o = d.oos || {};
     /* 扣费字段可能来自旧版后端（根本没有）。这时只能显示「未计算」——
-       绝不能把 undefined 当 0，那会让用户以为「扣费后收益恰好为零」。 */
-    var costed = v.costed || {};
-    var sens = d.costSensitivity || {};
-    var doubled = sens.doubled || {};
+       绝不能把 undefined 当 0，那会让用户以为「扣费后收益恰好为零」。
+       T10c：主判定读分层冲击成本；统一费率并列展示，不顶替缺失的主字段。 */
+    var cb = costBasis(d);
+    var costed = cb.hasTiered ? cb.tieredCosted : {};
+    var doubled = cb.hasTiered ? cb.tieredDoubled : {};
+    var uniform = cb.uniformCosted;
+    var uniformDoubled = cb.uniformDoubled;
     var cards = [
       ['综合分 IC', sgn(v.ic_mean, 4), '与未来 ' + (v.horizon || 5) + ' 日收益的秩相关（毛口径）'],
       ['t 值（修正后）', sgn(v.t_nw, 2),
@@ -238,13 +304,19 @@
         o.shrink != null ? ('后段强度为前段 ' + (o.shrink * 100).toFixed(0) + '%') : '数据不足'],
       ['扣费后 Top10 年化', isNum(costed.netTop10Annual) ? pc(costed.netTop10Annual, 2) : '—',
         isNum(costed.netTop10Annual)
-          ? ('样本 ' + (isNum(costed.n_trades) ? costed.n_trades : '—') + ' 笔 · ' +
-             verdictText(costed.verdict))
+          ? ('分层冲击成本 · 主判定 · ' +
+             (isNum(costed.n_trades) ? costed.n_trades : '—') + ' 笔 · ' +
+             verdictText(costed.verdict) +
+             (isNum(uniform.netTop10Annual)
+               ? '；统一费率 ' + pc(uniform.netTop10Annual, 2) + '（并列）' : ''))
           : '未计算（后端尚未产出扣费字段）'],
       ['费用×2 后', isNum(doubled.netTop10Annual) ? pc(doubled.netTop10Annual, 2) : '—',
         isNum(doubled.netTop10Annual)
-          ? ('全成本项翻倍 · ' + verdictText(sens.verdict))
+          ? ('分层冲击 · 全成本项翻倍 · ' + verdictText(cb.ls.verdict) +
+             (isNum(uniformDoubled.netTop10Annual)
+               ? '；统一费率 ' + pc(uniformDoubled.netTop10Annual, 2) + '（并列）' : ''))
           : '未计算（后端尚未产出敏感性字段）'],
+      outcomeCard(d),
       ['入选因子', (d.factors || []).length + ' 个', '共 ' + (d.entry || 's1_open') + ' 口径验证']
     ];
     document.getElementById('pkKpis').innerHTML = cards.map(function (c) {
@@ -261,15 +333,22 @@
   function renderVerdict(d) {
     var v = d.validation || {};
     var o = d.oos || {};
-    var costed = v.costed || {};
+    /* T10c：主判定只认分层冲击成本。统一费率字段缺失也不亮绿 ——
+       拿旧字段替新口径下结论，正是「证据不足却显示通过」的那一类自欺。 */
+    var cb = costBasis(d);
+    var ls = cb.ls;
+    var costed = cb.tieredCosted;
     var sens = d.costSensitivity || {};
     var rob = d.robustness || {};
-    var gate = costed.gate || {};
-    var hasCost = !!(costed.verdict || isNum(costed.netTop10Annual) || d.cost);
+    var gate = d.evidenceGate || {};
+    var hasCost = cb.hasTiered && cb.hasUniform;
     var strong = isNum(v.t_nw) && Math.abs(v.t_nw) >= 2;
     var stable = (o.verdict === 'pass');
     var costReady = hasCost && gate.passed === true &&
-      costed.verdict !== 'fail' && sens.verdict !== 'fail' && rob.verdict !== 'fail';
+      gate.basis === 'tiered-impact' &&
+      costed.verdict !== 'fail' && ls.verdict !== 'fail' &&
+      sens.verdict !== 'fail' && rob.verdict !== 'fail' &&
+      cb.uniformCosted.verdict !== 'fail' && sens.uniformVerdict !== 'fail';
     var box = document.getElementById('pkCaveat');
     var head = document.getElementById('pkVerdict');
     function warn(text, bg, border, fg) {
@@ -283,22 +362,35 @@
     var RED = ['#fff5f5', '#ffd6d6', '#a33'];
     if (o.verdict === 'fail') {
       warn('⚠ 前后段结论反号，这份名单不可用', RED[0], RED[1], RED[2]);
-    } else if (costed.verdict === 'insufficient' || gate.passed === false) {
-      var nTrade = isNum(gate.actual) ? gate.actual
+    } else if (costed.verdict === 'insufficient' ||
+               (gate.passed === false && gate.level === 'insufficient')) {
+      var cgate = costed.gate || {};
+      var nTrade = isNum(cgate.actual) ? cgate.actual
         : (isNum(costed.n_trades) ? costed.n_trades : '—');
-      var need = isNum(gate.requiredTrades) ? gate.requiredTrades : 50;
-      warn('⚠ 样本不足 ' + nTrade + ' 笔（门槛 ' + need +
-        ' 笔），本轮不能判定有效 —— 当观察清单看，别照着买',
-        AMBER[0], AMBER[1], AMBER[2]);
-    } else if (costed.verdict === 'fail' || sens.verdict === 'fail' ||
-               rob.verdict === 'fail') {
-      warn('⚠ 扣费后检验未通过（成本翻倍或参数簇不成立），这份名单不可用',
-        RED[0], RED[1], RED[2]);
+      var need = isNum(cgate.requiredTrades) ? cgate.requiredTrades : 50;
+      /* 防御：level=insufficient 但计数并不小于门槛时，不能写出
+         「样本不足 520 笔（门槛 50 笔）」这种自相矛盾的文案。
+         计数缺失时也走中性说法，不拿猜测的门槛冒充事实。 */
+      var reallyShort = isNum(nTrade) && isNum(need) && Number(nTrade) < Number(need);
+      if (reallyShort) {
+        warn('⚠ 分层冲击成本样本不足 ' + nTrade + ' 笔（门槛 ' + need +
+          ' 笔），本轮不能判定有效 —— 当观察清单看，别照着买',
+          AMBER[0], AMBER[1], AMBER[2]);
+      } else {
+        warn('⚠ 分层冲击成本证据不足，本轮不能判定有效 —— 当观察清单看，别照着买',
+          AMBER[0], AMBER[1], AMBER[2]);
+      }
+    } else if (costed.verdict === 'fail' || ls.verdict === 'fail' ||
+               sens.verdict === 'fail' || rob.verdict === 'fail' ||
+               cb.uniformCosted.verdict === 'fail') {
+      warn('⚠ 分层冲击成本下检验未通过（扣费后 / 成本翻倍 / 参数簇至少一项不成立）；' +
+        '统一费率结果为 ' + verdictText(sens.uniformVerdict) +
+        '，仅并列展示 —— 这份名单不可用', RED[0], RED[1], RED[2]);
     } else if (!hasCost) {
-      warn('⚠ 扣费后验证尚未计算，本轮不能判定有效 —— 当观察清单看，别照着买',
-        AMBER[0], AMBER[1], AMBER[2]);
+      warn('⚠ 分层冲击成本口径尚未计算（或缺少统一费率并列字段），本轮不能判定有效' +
+        ' —— 当观察清单看，别照着买', AMBER[0], AMBER[1], AMBER[2]);
     } else if (strong && stable && costReady) {
-      head.textContent = '这份名单通过了基础检验与扣费后检验，但仍然只是「观察候选」，不是买入指令';
+      head.textContent = '这份名单通过了基础检验与分层冲击成本扣费后检验，但仍然只是「观察候选」，不是买入指令';
       box.className = 'fk-caveat';
       box.style.background = '';
       box.style.borderColor = '';
@@ -569,18 +661,22 @@
 
     /* 扣费小结只放在这里，**不碰上面的 IC**：统一费率不改横截面排名，
        把 IC 换成净 IC 只会掩盖成本，而不是揭示成本。
-       字段缺失时说「尚未计算」，绝不显示 0 —— 0 会被读成「扣费后刚好不赚」。 */
-    var costed = (d.validation || {}).costed || {};
-    var sens = d.costSensitivity || {};
-    var doubled = sens.doubled || {};
+       T10c：主判定读分层冲击成本，统一费率并列；字段缺失时说「尚未计算」，
+       绝不拿旧字段替主口径下结论、也不把 undefined 显示成 0。 */
+    var cb = costBasis(d);
+    var costed = cb.hasTiered ? cb.tieredCosted : {};
+    var doubled = cb.hasTiered ? cb.tieredDoubled : {};
     var netNote = isNum(costed.netTopSpreadAnnual)
-      ? ('扣费后十分组价差年化 ' + pc(costed.netTopSpreadAnnual, 2) +
+      ? ('分层冲击成本（主判定）扣费后十分组价差年化 ' +
+         pc(costed.netTopSpreadAnnual, 2) +
          ' · 样本 ' + (isNum(costed.n_trades) ? costed.n_trades : '—') + ' 笔' +
          ' · 费用×2 后 ' + (isNum(doubled.netTop10Annual)
-           ? pc(doubled.netTop10Annual, 2) + '（' + verdictText(sens.verdict) + '）'
+           ? pc(doubled.netTop10Annual, 2) + '（' + verdictText(cb.ls.verdict) + '）'
            : '未计算') +
+         (isNum(cb.uniformCosted.netTop10Annual)
+           ? '；统一费率 ' + pc(cb.uniformCosted.netTop10Annual, 2) + '（并列）' : '') +
          '。上方 IC 为毛口径，不能用净 IC 替代。')
-      : '扣费后口径尚未计算（后端未产出新字段）；上方 IC 一律为毛口径，不能据此判断扣费后表现。';
+      : '扣费后口径尚未计算（后端未产出分层冲击成本字段）；上方 IC 一律为毛口径，不能据此判断扣费后表现。';
 
     var rows = periods.slice().reverse();            /* 最近的排在前面 */
     box.innerHTML =

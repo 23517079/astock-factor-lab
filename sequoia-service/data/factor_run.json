@@ -1,62 +1,53 @@
 {
   "running": null,
-  "runId": "20261117T202255",
-  "startedAt": "2026-11-17T20:22:55",
-  "finishedAt": "2026-11-17T20:35:08",
-  "targetDates": [
-    "2026-11-17"
-  ],
+  "runId": "20261119T185309",
+  "startedAt": "2026-11-19T18:53:09",
+  "finishedAt": "2026-11-19T19:05:47",
+  "targetDates": [],
   "ok": true,
   "partial": false,
   "warnings": [],
-  "cost": 733.5,
+  "cost": 758.0,
   "error": null,
-  "trigger": "scheduler",
+  "trigger": "manual",
   "verify": {
     "ok": true,
-    "checked": 120,
-    "maxRelErr": 5.582338564318965e-08,
+    "checked": 0,
+    "maxRelErr": 0.0,
     "mismatch": 0,
     "axis": {
-      "ok": true,
-      "dates": true,
-      "symbols": true,
-      "mode": "tail",
-      "dateMismatch": 0,
-      "symbolMismatch": 0,
-      "tailPendingDates": 0,
-      "tailPendingSymbols": 0
+      "mode": "tail"
     },
-    "cacheSkipped": false,
+    "cacheSkipped": true,
     "residualDates": [],
     "price": {
       "loaded": true,
-      "cost": 17.4,
+      "cost": 15.7,
       "horizon": 5,
       "entry": "s1_open",
-      "dates": 1568,
+      "dates": 1569,
       "symbols": 5030
     },
     "ts": {
-      "appended": 24,
+      "appended": 0,
       "factors": 24,
       "skipped": [
-        "2026-11-11",
         "2026-11-12",
         "2026-11-13",
         "2026-11-16",
-        "2026-11-17"
+        "2026-11-17",
+        "2026-11-18"
       ],
       "reconcile": "ok",
-      "elapsed": 19.66
+      "elapsed": 15.99
     },
     "rolling": {
       "n_periods": 70,
       "skippedFactors": [],
       "latest": {
-        "tIndex": 1421,
-        "asOf": "2026-11-17",
-        "icCutoff": "2026-11-10",
+        "tIndex": 1422,
+        "asOf": "2026-11-18",
+        "icCutoff": "2026-11-11",
         "n_factors": 24,
         "n_considered": 24,
         "n_evaluable": 24,
@@ -72,11 +63,11 @@
           "obv_slope20",
           "intraday_ret20"
         ],
-        "avgIc": -0.0413005413714283,
-        "avgIcSelected": -0.07169681362479256,
-        "avgIcSelectedAdj": -0.008380115060963025
+        "avgIc": -0.04334760813966593,
+        "avgIcSelected": -0.07418510262538835,
+        "avgIcSelectedAdj": -0.00847576928843207
       },
-      "elapsed": 2.58
+      "elapsed": 2.46
     },
     "score": {
       "ok": true,
@@ -87,7 +78,7 @@
     "export": {
       "ok": true,
       "evalAsOf": "2026-11-15 21:35",
-      "dataThrough": "2026-11-17",
+      "dataThrough": "2026-11-18",
       "rollingPeriods": 70
     },
     "partial": false,

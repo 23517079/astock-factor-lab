@@ -243,6 +243,95 @@ def case_monotonic(tmp: str) -> None:
         env.cleanup()
 
 
+# ── 6. T10b 分层冲击成本 ────────────────────────────────────
+def case_liquidity_tiers() -> None:
+    """五分位单调 / 污染压制 / tier=2 与统一费率逐位等价。"""
+    print("\n[6] T10b 分层冲击：五分位单调 + 污染样本压制 + 中位档等价")
+
+    dates = ["2022-01-%02d" % d for d in range(4, 24)]
+    symbols = ["S%03d" % i for i in range(100)]
+    close = pd.DataFrame(10.0, index=dates, columns=symbols, dtype="float64")
+    # 成交额横截面严格递增 → tier 必须单调不减（低成交额=差档）
+    base_vol = np.tile(np.arange(1, 101, dtype="float64") * 1.0e5,
+                       (len(dates), 1))
+    vol = pd.DataFrame(base_vol, index=dates, columns=symbols, dtype="float64")
+    tier_payload = TC.liquidity_tiers(close, vol, dates, symbols)
+    tiers = tier_payload["tiers"]
+
+    ok("tier 矩阵形状与轴一致", tiers.shape == (len(dates), len(symbols))
+       and list(tiers.index) == dates, str(tiers.shape))
+    day = dates[5]
+    row = list(tiers.loc[day].to_numpy())
+    ok("五分位单调：成交额越大 tier 越高（冲击倍率越低）",
+       all(row[i] <= row[i + 1] for i in range(len(row) - 1))
+       and row[0] == 0 and row[-1] == 4,
+       "首=%d 末=%d" % (row[0], row[-1]))
+    ok("五个档位都出现（不是只用了两档）",
+       set(int(v) for v in row) == {0, 1, 2, 3, 4},
+       str(sorted(set(int(v) for v in row))))
+    ok("倍率按差→好严格递减",
+       list(TC.LIQUIDITY_MULTIPLIERS) == [3.0, 1.5, 1.0, 0.7, 0.5]
+       and all(TC.LIQUIDITY_MULTIPLIERS[i] > TC.LIQUIDITY_MULTIPLIERS[i + 1]
+               for i in range(4)), str(TC.LIQUIDITY_MULTIPLIERS))
+    ok("无污染时 nLiquidityCapped=0（不虚报）",
+       int(tier_payload["nLiquidityCapped"]) == 0,
+       str(tier_payload["nLiquidityCapped"]))
+
+    # 污染：tier[dates[5]] 用的是 vol[dates[6]]（买入日 d+1）
+    dirty = vol.copy()
+    dirty.loc[dates[6], symbols[-1]] = 6.0e9        # > volume cap 5e9
+    dirty_payload = TC.liquidity_tiers(close, dirty, dates, symbols)
+    dirty_tiers = dirty_payload["tiers"]
+    ok("污染样本被压到最差档（原本 tier=4 → 0）",
+       int(dirty_tiers.loc[day, symbols[-1]]) == 0 and row[-1] == 4,
+       "%d → %d" % (row[-1], int(dirty_tiers.loc[day, symbols[-1]])))
+    ok("nLiquidityCapped 精确计数=1（不是布尔开关）",
+       int(dirty_payload["nLiquidityCapped"]) == 1,
+       str(dirty_payload["nLiquidityCapped"]))
+    ok("污染只影响对应格，其余格 tier 不变",
+       int((dirty_tiers.iloc[:len(dates) - 1].to_numpy()
+            != tiers.iloc[:len(dates) - 1].to_numpy()).sum()) == 1)
+
+    # 无成交量：全部最差档，不能假装「数据很好」
+    none_payload = TC.liquidity_tiers(close, None, dates, symbols)
+    ok("成交量缺失 → 全部 tier 0（不假装覆盖过）",
+       bool((none_payload["tiers"].to_numpy() == 0).all())
+       and int(none_payload["nUnrated"]) > 0,
+       "nUnrated=%d" % none_payload["nUnrated"])
+
+    # 成本因子：中位档倍率 1.0 必须逐位等于统一费率 adjust_factor
+    mid = pd.DataFrame(2, index=dates, columns=symbols, dtype="int8")
+    kw_mid = TC.tiered_cost_factor(dates, 5, mid, "a_share", 1.0)
+    k_uni = TC.adjust_factor(dates, 5, "a_share", 1.0)
+    k_uni_df = pd.DataFrame(
+        np.tile(k_uni.to_numpy()[:, None], (1, len(symbols))),
+        index=dates, columns=symbols, dtype="float64")
+    both = kw_mid.notna() & k_uni_df.notna()
+    worst = float((kw_mid[both] - k_uni_df[both]).abs().max().max())
+    ok("tier=2（倍率 1.0）与统一费率 adjust_factor 逐位相等",
+       worst < 1e-12 and int(both.to_numpy().sum()) > 0,
+       "max|Δ|=%g，%d 格" % (worst, int(both.to_numpy().sum())))
+
+    worst_t = pd.DataFrame(0, index=dates, columns=symbols, dtype="int8")
+    best_t = pd.DataFrame(4, index=dates, columns=symbols, dtype="int8")
+    kw_worst = TC.tiered_cost_factor(dates, 5, worst_t, "a_share", 1.0)
+    kw_best = TC.tiered_cost_factor(dates, 5, best_t, "a_share", 1.0)
+    d = (kw_worst - kw_best).dropna()
+    mean_diff = float(d.mean().mean()) if d.size else 0.0
+    ok("差档成本因子显著低于好档（k 越小=成本越高）",
+       mean_diff < -0.001, "mean(k差-k好)=%+.5f" % mean_diff)
+
+    # 分层后 IC 不再天然不变（这是分层口径与统一费率的本质差别）
+    rng = np.random.default_rng(20261118)
+    fwd = pd.DataFrame(rng.normal(0.001, 0.02, size=(len(dates), len(symbols))),
+                       index=dates, columns=symbols)
+    n_worst = TC.net_forward_wide(fwd, kw_worst)
+    n_best = TC.net_forward_wide(fwd, kw_best)
+    spread = float((n_best - n_worst).abs().mean().mean())
+    ok("分层净收益逐格不同（k[i,s] 不是逐日常数）", spread > 1e-4,
+       "mean|Δ净收益|=%.5f" % spread)
+
+
 def main() -> int:
     tmp = tempfile.mkdtemp(prefix="trade_cost_test_")
     t0 = time.time()
@@ -256,6 +345,7 @@ def main() -> int:
         case_min_commission()
         case_settlement(tmp)
         case_monotonic(tmp)
+        case_liquidity_tiers()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

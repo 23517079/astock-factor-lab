@@ -64,19 +64,124 @@ npy 是裸矩阵，`open_memmap` 改不了 shape 头，就地追加中断会把�
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
+import sys
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
-CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "data", "panel_cache")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# 生产 db 与生产缓存目录（用于判定「本次是不是真机」）。
+PROD_DB = os.path.join(_HERE, "data", "sequoia_v2.db")
+PROD_CACHE_DIR = os.path.join(_HERE, "data", "panel_cache")
+# 缓存目录的「默认值」= 生产目录。所有低层路径函数都经 `_cache_dir()` 取目录：
+# 先看本次 run 绑定的 contextvar，再退回这个默认值。这样只要有人在写盘前
+# 绑定了 db 对应的隔离目录，**整条写链**（npy / meta / stage）都会自动跟随。
+CACHE_DIR = PROD_CACHE_DIR
+
+# 每次 run 的缓存目录绑定（协程/线程安全；不污染模块全局）。
+_ACTIVE_CACHE_DIR: ContextVar[Optional[str]] = ContextVar(
+    "panel_cache_dir", default=None)
+
+
+def _cache_dir() -> str:
+    """本次写盘真正使用的缓存目录：run 绑定优先，否则生产默认值。"""
+    return _ACTIVE_CACHE_DIR.get() or CACHE_DIR
+
+
+def _main_db_path(conn: sqlite3.Connection) -> Optional[str]:
+    """取 conn 指向的主库绝对路径（`:memory:` / 匿名库返回 None）。
+
+    T13 修正：原来 `os.path.abspath(row[2] or "")` 在 `:memory:`（PRAGMA 报的
+    文件名是空串）时会返回**当前工作目录**，于是「内存库」被当成「cwd 下的库」，
+    缓存目录就绑成了 `<cwd>/panel_cache`。调用方（`cache_dir_for_conn` /
+    `isolated_cache_io`）都靠 `is None` 判断「拿不到库路径，别绑」—— 返回 cwd
+    会让它们误以为拿到了合法路径。必须返回 None。
+    """
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row[1] == "main":
+                rel = row[2] or ""
+                if not rel or rel == ":memory:":
+                    return None
+                return os.path.abspath(rel)
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def cache_dir_for_db(db_path: str) -> str:
+    """db 对应的缓存目录 = db 同级的 `panel_cache`。
+    生产 db → 生产目录（真机零变化）；临时 db → 临时目录（天然隔离）。"""
+    return os.path.join(os.path.dirname(os.path.abspath(db_path)), "panel_cache")
+
+
+def bind_cache_dir_for_run(db_path: str) -> Optional[object]:
+    """把本次 run 的缓存目录绑定到 db 同级目录，返回可 restore 的 token。
+
+    尊重调用方**显式**指定的非生产 CACHE_DIR（测试隔离用）：那种情况下不动，
+    返回 None。仅在 CACHE_DIR 仍是生产默认值、且 db 不是生产库时才绑定隔离目录。
+    若本次调用链已有活跃绑定（嵌套调用），也不重复绑定，返回 None。
+    """
+    if _ACTIVE_CACHE_DIR.get() is not None:
+        return None                      # 已有活跃绑定：尊重，不重复
+    if os.path.abspath(CACHE_DIR) != os.path.abspath(PROD_CACHE_DIR):
+        return None                      # 显式隔离已生效（如测试 monkeypatch），尊重
+    if os.path.abspath(db_path) == os.path.abspath(PROD_DB):
+        return None                      # 真机：沿用生产默认，零变化
+    return _ACTIVE_CACHE_DIR.set(cache_dir_for_db(db_path))
+
+
+def unbind_cache_dir_for_run(token: Optional[object]) -> None:
+    if token is not None:
+        _ACTIVE_CACHE_DIR.reset(token)
+
+
+def cache_dir_for_conn(conn: sqlite3.Connection) -> Optional[str]:
+    """直接调用（不经 run_pipeline）时的兜底：conn 指向非生产库且 CACHE_DIR
+    仍是生产默认值时，返回 conn 的隔离缓存目录；否则 None。"""
+    if _ACTIVE_CACHE_DIR.get() is not None:
+        return None
+    if os.path.abspath(CACHE_DIR) != os.path.abspath(PROD_CACHE_DIR):
+        return None
+    dbp = _main_db_path(conn)
+    if not dbp or os.path.abspath(dbp) == os.path.abspath(PROD_DB):
+        return None
+    return cache_dir_for_db(dbp)
+
+
+def isolated_cache_io(fn: Callable) -> Callable:
+    """给「接受 conn 的写/读函数」自动绑一次缓存目录（defense-in-depth）。
+
+    病根回顾：写盘路径绑的是模块全局 `CACHE_DIR`，而调用方给的 `db`/`conn`
+    可以是临时库。二者一旦脱钩，临时库的小样本就会写进生产 `data/panel_cache`。
+    本装饰器不替代 run_pipeline 的显式绑定，而是**兜底**：任何直接调用
+    （CLI / 探针 / 测试）只要 conn 指向非生产库，写盘就自动落到 conn 的同级
+    `panel_cache`，且不污染其它线程（ContextVar 隔离）。
+
+    真机（conn 指向生产库）与显式设过非生产 CACHE_DIR 的测试：绑定为 None，
+    行为零变化。
+    """
+    @functools.wraps(fn)
+    def wrapper(conn: sqlite3.Connection, *args: Any, **kwargs: Any) -> Any:
+        token = None
+        try:
+            if conn is not None:
+                dbp = _main_db_path(conn)
+                if dbp:
+                    token = bind_cache_dir_for_run(dbp)
+            return fn(conn, *args, **kwargs)
+        finally:
+            unbind_cache_dir_for_run(token)
+    return wrapper
 
 # staging 子目录名（与 meta.json 同级，便于整体 rename/删除）
 STAGE_NAME = "_stage"
@@ -94,11 +199,11 @@ _MEMO: Dict[str, Dict[str, Any]] = {}
 # 路径与小工具
 # ────────────────────────────────────────────────────────────
 def _meta_path() -> str:
-    return os.path.join(CACHE_DIR, "meta.json")
+    return os.path.join(_cache_dir(), "meta.json")
 
 
 def _stage_dir() -> str:
-    return os.path.join(CACHE_DIR, STAGE_NAME)
+    return os.path.join(_cache_dir(), STAGE_NAME)
 
 
 def _stage_npy(name: str) -> str:
@@ -114,7 +219,7 @@ def _stage_manifest_path() -> str:
 
 
 def _npy_path(name: str) -> str:
-    return os.path.join(CACHE_DIR, name + ".npy")
+    return os.path.join(_cache_dir(), name + ".npy")
 
 
 def _db_key(conn: sqlite3.Connection) -> str:
@@ -410,6 +515,7 @@ def _migrate_legacy_meta(conn: sqlite3.Connection, meta: Dict[str, Any],
     return True
 
 
+@isolated_cache_io
 def ensure(conn: sqlite3.Connection, factors: Iterable[str] = (),
            min_rows: int = 200_000, verbose: bool = True) -> Dict[str, Any]:
     """确保指定因子的缓存存在；缺的补上，结构签名不一致则整体重建。
@@ -462,7 +568,7 @@ def ensure(conn: sqlite3.Connection, factors: Iterable[str] = (),
     want = list(factors) or registry_factor_names()
 
     n_dates, n_syms = _shape_of(meta)
-    os.makedirs(CACHE_DIR, exist_ok=True)
+    os.makedirs(_cache_dir(), exist_ok=True)
 
     built: List[str] = []
     skipped: List[str] = []
@@ -1138,8 +1244,8 @@ def coverage(conn: Optional[sqlite3.Connection] = None,
         present.append(name)
 
     # 磁盘上存在但 meta 里没有登记的 npy = 上次中断残留的孤儿，一律不算可用
-    on_disk = sorted(f[:-4] for f in os.listdir(CACHE_DIR) if f.endswith(".npy")) \
-        if os.path.isdir(CACHE_DIR) else []
+    on_disk = sorted(f[:-4] for f in os.listdir(_cache_dir()) if f.endswith(".npy")) \
+        if os.path.isdir(_cache_dir()) else []
     orphans = [f for f in on_disk if f not in entries]
 
     staged = sorted(f[:-4] for f in os.listdir(_stage_dir()) if f.endswith(".npy")) \
@@ -1164,8 +1270,8 @@ def info() -> Dict[str, Any]:
         if os.path.exists(p):
             total += os.path.getsize(p)
     n_dates, n_syms = _shape_of(meta)
-    on_disk = sorted(f[:-4] for f in os.listdir(CACHE_DIR) if f.endswith(".npy")) \
-        if os.path.isdir(CACHE_DIR) else []
+    on_disk = sorted(f[:-4] for f in os.listdir(_cache_dir()) if f.endswith(".npy")) \
+        if os.path.isdir(_cache_dir()) else []
     return {"sig": meta.get("sig"),
             "fingerprint": meta.get("sig") or meta.get("fingerprint"),
             "legacyMeta": bool(not meta.get("sig") and meta.get("fingerprint")),
@@ -1176,29 +1282,73 @@ def info() -> Dict[str, Any]:
             "orphans": [f for f in on_disk if f not in (meta.get("factors") or {})],
             "stage": {"dir": _stage_dir(),
                       "pending": os.path.isdir(_stage_dir())},
-            "dir": CACHE_DIR}
+            "dir": _cache_dir()}
 
 
-def clear() -> None:
-    """删掉 meta 登记的全部 npy + meta.json + staging。
+def clear() -> int:
+    """删掉 meta 登记的全部 npy + meta.json + staging；返回删掉的 npy 个数。
+
+    **删哪个目录由 `_cache_dir()`（run 绑定优先）决定**，所以调用方必须先把
+    绑定坐实（见 `_cli_clear`）。
 
     **不要在生产目录上随手跑**：24 个因子重建约 84 分钟。
     """
+    removed = 0
     meta = _load_meta()
     for name in (meta.get("factors") or {}):
         p = _npy_path(name)
         if os.path.exists(p):
             os.remove(p)
+            removed += 1
     if os.path.exists(_meta_path()):
         os.remove(_meta_path())
     abort_stage()
+    return removed
 
 
 # ────────────────────────────────────────────────────────────
 # CLI
 # ────────────────────────────────────────────────────────────
+def _cli_clear(db: str) -> int:
+    """`--clear` 的执行体：**先确定目标目录，再动手**（T13 P0 穿库修复）。
+
+    历史 bug（QA T13 静态审计 P0-1）：`main()` 里 `--clear` 分支在
+    `bind_cache_dir_for_run()` 之前就调了 `clear()`，而 `clear()` 又不带
+    `@isolated_cache_io`（它不接 conn）。于是：
+
+        panel_cache.py --clear --db /tmp/x.db
+
+    会先 `_load_meta()` 读**生产**清单，再按 `_npy_path()` 把生产 24 个 npy
+    逐个 `os.remove` —— 一条命令毁掉 84 分钟的核心产物，且事后看不出是谁删的。
+
+    现在顺序固定：解析 db → 绑定 → **校验绑定真的生效** → 删 → finally 还原。
+
+    fail-closed（两条，任一命中都拒绝执行，绝不「绑不上就按默认删」）：
+      1) `db` 是空串 / `:memory:`（解析不出可用目录）；
+      2) 绑定后实际缓存目录仍是生产目录，但 `db` 明明不是生产库。
+    """
+    if not db or ":memory:" in db:
+        print("拒绝执行 --clear：--db=%r 解析不出可用的缓存目录。" % (db,),
+              file=sys.stderr)
+        return 2
+    token = bind_cache_dir_for_run(db)
+    try:
+        target_abs = os.path.abspath(_cache_dir())
+        prod_abs = os.path.abspath(PROD_CACHE_DIR)
+        if target_abs == prod_abs and os.path.abspath(db) != os.path.abspath(PROD_DB):
+            print("拒绝执行 --clear：db=%s 不是生产库，但绑定后缓存目录仍是生产目录"
+                  " %s（绑定未生效）。" % (db, target_abs), file=sys.stderr)
+            return 2
+        removed = clear()
+        print("已清空 %s（%d 个 npy + meta.json）" % (target_abs, removed))
+        return 0
+    finally:
+        unbind_cache_dir_for_run(token)
+
 def _cli_append(db: str, dates: str, factors: str, commit: bool) -> int:
     """手动尾部追加（冷启动后的补做路径，日常由 run_factor_pipeline.py 调用）。"""
+    # CLI 直连时也跟随 db：绑定整段 stage→verify→commit 序列（P0 隔离护栏）。
+    token = bind_cache_dir_for_run(db)
     conn = sqlite3.connect(db, timeout=120)
     try:
         target = [d.strip() for d in dates.split(",") if d.strip()]
@@ -1224,13 +1374,16 @@ def _cli_append(db: str, dates: str, factors: str, commit: bool) -> int:
         return 0 if cr["ok"] else 2
     finally:
         conn.close()
+        unbind_cache_dir_for_run(token)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
 
     ap = argparse.ArgumentParser(description="因子面板缓存管理")
-    ap.add_argument("--db", default="data/sequoia_v2.db")
+    # 默认值用绝对路径：相对路径会把「是否生产库」的判断绑到 CWD 上，
+    # 而 --clear 的安全性正依赖这个判断（见 _cli_clear）。
+    ap.add_argument("--db", default=PROD_DB)
     ap.add_argument("--factors", default="", help="逗号分隔；默认全部")
     ap.add_argument("--info", action="store_true", help="只看缓存现状")
     ap.add_argument("--sig", action="store_true", help="打印结构签名")
@@ -1248,9 +1401,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     if args.clear:
-        clear()
-        print("已清空 ", CACHE_DIR)
-        return 0
+        # ⚠ 必须在绑定之后执行（T13 P0-1）：见 _cli_clear 的 docstring。
+        return _cli_clear(args.db)
     if args.info:
         print(json.dumps(info(), ensure_ascii=False, indent=2))
         return 0
@@ -1258,6 +1410,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.append:
         return _cli_append(args.db, args.append, args.factors, not args.no_commit)
 
+    # CLI 直连的读/迁移/校验路径也跟随 db（P0 隔离护栏）：绑定整段操作。
+    cli_token = bind_cache_dir_for_run(args.db)
     conn = sqlite3.connect(args.db, timeout=60)
     try:
         if args.sig:
@@ -1324,6 +1478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     finally:
         conn.close()
+        unbind_cache_dir_for_run(cli_token)
 
 
 if __name__ == "__main__":

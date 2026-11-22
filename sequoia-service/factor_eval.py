@@ -1107,34 +1107,46 @@ def main() -> int:
     ap.add_argument("--no-corr", action="store_true", help="跳过因子相关矩阵（更快）")
     ap.add_argument("--db", default=DB, help="数据库路径")
     args = ap.parse_args()
-
-    # 提前拦住非法 horizon：让分数在参数校验阶段就失败，而不是在算年化时炸
-    if args.horizon < 1:
-        raise SystemExit("--horizon 必须 >= 1，收到 %d" % args.horizon)
-    if args.groups < 2:
-        raise SystemExit("--groups 必须 >= 2，收到 %d" % args.groups)
-
-    factors = [x.strip() for x in args.factor.split(",") if x.strip()] if args.factor else None
-    horizons = tuple(int(x) for x in args.horizons.split(",") if x.strip())
-    if any(h < 1 for h in horizons):
-        raise SystemExit("--horizons 里的周期必须都 >= 1，收到 %s" % (horizons,))
-
+    # T13 穿库修复：独立 CLI 必须跟随 --db。没有这层绑定时，`--db <临时库>`
+    # 只换了主库，产物仍按模块常量写进生产 data/ —— 临时库的结论会覆盖真结论。
+    # bind 放在 try 之外：fail-closed 抛错时没有 token 可还，塞进 try 只会误导。
+    # `--out` 的默认值是**绝对**生产路径，不给 --out 就原地覆盖生产 eval。
+    import io_bindings
+    _default_out = DEFAULT_OUT          # bind 之前抓「出厂默认」（绝对生产路径）
+    tok = io_bindings.bind_for_db(args.db)
     try:
-        payload = run(db_path=args.db, factors=factors, horizon=args.horizon,
-                      start=args.start, end=args.end, out=args.out,
-                      n_groups=args.groups, min_stocks=args.min_stocks,
-                      horizons=horizons, do_corr=not args.no_corr,
-                      entry=args.entry, verbose=True)
-    except ValueError as exc:            # 参数组合非法（如 s1_close + h=1），干净退出
-        print("参数错误：%s" % exc, file=sys.stderr)
-        return 2
+        if args.out == _default_out:
+            args.out = io_bindings.resolve_out(args.db, _default_out)
 
-    print_table(payload)
-    targets = factors or [n for n in payload["factors"] if "error" not in payload["factors"][n]]
-    if len(targets) <= 3:                 # 因子少的时候把明细也打出来
-        for name in targets:
-            print_single(payload, name)
-    return 0
+        # 提前拦住非法 horizon：让分数在参数校验阶段就失败，而不是在算年化时炸
+        if args.horizon < 1:
+            raise SystemExit("--horizon 必须 >= 1，收到 %d" % args.horizon)
+        if args.groups < 2:
+            raise SystemExit("--groups 必须 >= 2，收到 %d" % args.groups)
+
+        factors = [x.strip() for x in args.factor.split(",") if x.strip()] if args.factor else None
+        horizons = tuple(int(x) for x in args.horizons.split(",") if x.strip())
+        if any(h < 1 for h in horizons):
+            raise SystemExit("--horizons 里的周期必须都 >= 1，收到 %s" % (horizons,))
+
+        try:
+            payload = run(db_path=args.db, factors=factors, horizon=args.horizon,
+                          start=args.start, end=args.end, out=args.out,
+                          n_groups=args.groups, min_stocks=args.min_stocks,
+                          horizons=horizons, do_corr=not args.no_corr,
+                          entry=args.entry, verbose=True)
+        except ValueError as exc:            # 参数组合非法（如 s1_close + h=1），干净退出
+            print("参数错误：%s" % exc, file=sys.stderr)
+            return 2
+
+        print_table(payload)
+        targets = factors or [n for n in payload["factors"] if "error" not in payload["factors"][n]]
+        if len(targets) <= 3:                 # 因子少的时候把明细也打出来
+            for name in targets:
+                print_single(payload, name)
+        return 0
+    finally:
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

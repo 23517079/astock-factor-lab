@@ -48,6 +48,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import panel_cache as PC                          # noqa: E402
+import prod_guard                                 # noqa: E402
 from factors import registry                      # noqa: E402
 
 PROD_DB = os.path.join(HERE, "data", "sequoia_v2.db")
@@ -412,6 +413,12 @@ def main() -> int:
     FAILS.clear()
     real_cache = PC.CACHE_DIR
     tmp = tempfile.mkdtemp(prefix="panel_cache_t01_")
+    # T13 P1-9：本测试靠手工把 PC.CACHE_DIR 指到 temp 来隔离，**没有 prod_guard
+    # 兜底** —— 一旦哪一步漏回 CACHE_DIR（或某个函数直接用了模块全局而不是
+    # _cache_dir()），就会静默写进生产 data/panel_cache，而测试照样全绿。
+    # 注意：本测试**不能**与 `panel_cache.py --build-all` 并发运行，
+    # 否则重建会改写生产缓存 → 快照 diff 假红。
+    guard = prod_guard.snapshot()
     print("=" * 74)
     print("T01 缓存层改造验收（临时目录 %s）" % tmp)
     print("=" * 74)
@@ -448,6 +455,14 @@ def main() -> int:
     finally:
         PC.CACHE_DIR = real_cache
         PC.reset_memo()
+        # 还原是否真的生效：QA 前提#6 —— 忘了还原会让**后续整个进程**的缓存绑定
+        # 静默失效（bind_cache_dir_for_run 见到 CACHE_DIR != 生产就直接返回 None）。
+        ok("用例结束 PC.CACHE_DIR 已还原成生产默认（否则后续绑全会静默失效）",
+           os.path.abspath(PC.CACHE_DIR) == os.path.abspath(real_cache),
+           PC.CACHE_DIR)
+        changed = prod_guard.diff(guard)
+        ok("生产 data/ 一个字节都没被写（prod_guard deep：panel_cache + factor_ts npz）",
+           not changed, str(changed[:6]))
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("\n========================================")

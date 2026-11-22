@@ -55,6 +55,14 @@ def main(argv=None) -> int:
                   % (cov.get("missing"), cov.get("badShape")), flush=True)
             return 2
         if not args.yes:
+            # T13 P2 防呆：非交互环境（CI / 管道 / 被别的脚本调起）里没给 --yes 时
+            # **退出非零**。原来这里 return 0，调用方会把「什么都没跑」当成
+            # 「验收通过」——绿色但假的信号，比红更危险。
+            # 交互终端仍返回 0：操作员已经看到提示，这本来就是「先跑前置检查」的用法。
+            import io_bindings
+            if not io_bindings.confirm_prod_write([TS.ts_dir()],
+                                                  prog="t03_prod_accept.py"):
+                return 2
             print("前置检查通过。真跑请加 --yes。")
             return 0
 

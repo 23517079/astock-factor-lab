@@ -41,6 +41,7 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 import os
@@ -585,9 +586,26 @@ def case_generate_payload(tmp: str) -> None:
 
         sel = payload.get("factors") or []
         w = payload.get("weights") or {}
-        ok("等权（每个因子 1/N）",
-           bool(sel) and all(abs(float(w.get(n, -1)) - 1.0 / len(sel)) < 1e-12 for n in sel),
-           "N=%d w=%s" % (len(sel), (list(w.values())[:2] if w else [])))
+        ok("默认权重口径 t_half（不再是等权）",
+           payload.get("weightMode") == FS.WF_WEIGHT_MODE == "t_half",
+           str(payload.get("weightMode")))
+        ok("weights 是归一化的概率分布（和为 1、全非负）",
+           bool(w) and abs(sum(float(v) for v in w.values()) - 1.0) < 1e-9
+           and all(float(v) >= 0 for v in w.values()),
+           "sum=%.12f" % sum(float(v) for v in w.values()))
+        pw = payload.get("periodWeights") or []
+        ok("periodWeights 已落盘（每期 cutoff 内 tNw + 权重）",
+           bool(pw) and all({"asOf", "icCutoff", "tNw", "weights"} <= set(p)
+                            for p in pw), "%d 期" % len(pw))
+        last_pw = pw[-1] if pw else {}
+        ok("weights 与最后一期 periodWeights.weights 逐位一致（同一唯一入口）",
+           bool(last_pw) and set(w) == set(last_pw.get("weights") or {})
+           and all(abs(float(w[n]) - float(last_pw["weights"][n])) < 1e-12 for n in w),
+           str(list(w.items())[:2]))
+        ok("t_half 确实不是等权（至少两个因子权重不同，证明新口径生效）",
+           len(sel) > 1 and any(abs(float(w.get(n, 0)) - 1.0 / len(sel)) > 1e-6
+                                for n in sel),
+           "N=%d w=%s" % (len(sel), [round(float(w.get(n, 0)), 4) for n in sel[:3]]))
         ok("clusters 为空（逐期不做相关去冗余 —— 那要用全样本相关矩阵）",
            payload.get("clusters") == {})
         meta = payload.get("factorMeta") or {}
@@ -1030,6 +1048,291 @@ def case_exit_code_mapping(tmp: str) -> None:
         FS.generate = orig
 
 
+# ────────────────────────────────────────────────────────────
+# [13] T10a：t^0.5 权重公式 / equal 开关 / cutoff 内 tNw / grep
+# ────────────────────────────────────────────────────────────
+def case_t_half_weights(tmp: str) -> None:
+    """权重也必须在 cutoff 内定：扰动 cutoff 后数据不得改 safe 期权重。
+
+    牙齿设计（与 [1]/[8] 同一套路）：
+      * 两个环境分别写自己的 `factor_eval.json`，并把**全样本 t_nw 的相对
+        比例**人为改成不同（clean 递增 / per 递减），模拟「全样本 t 被 cut
+        后数据污染」。只做整体缩放没用 —— 归一化会把缩放抵消掉。
+      * 正常实现只吃 `<= icCutoff` 的 tNw → safe 期权重逐字不变。
+      * 注入 buggy 版 `wf_weights`（改读全样本 t）→ safe 期权重必然变 → 被抓。
+    若两个环境共用一份 evald 或用统一乘子扰动，这条用例就是空壳。
+    """
+    print("\n[13] T10a 权重：t^0.5 公式 / equal A/B / cutoff 内 tNw / 源码 grep")
+
+    # ---- (a) 纯函数公式（翻转因子的负 t 乘 verdict 符号后转正）----
+    names = ["a", "b", "c", "d"]
+    tstats = {"a": 4.0, "b": -4.0, "c": 1.0, "d": 0.0}
+    signs = {"a": 1, "b": -1, "c": 1, "d": 1}
+    w = FS.wf_weights(names, tstats, signs)
+    # eff = [4, 4, 1, 0] → raw = [2, 2, 1, 0] → /5
+    expect = {"a": 0.4, "b": 0.4, "c": 0.2, "d": 0.0}
+    ok("公式 max(0, tNw×verdict)^0.5 后归一（含翻转因子）",
+       all(abs(w[n] - expect[n]) < 1e-12 for n in names)
+       and abs(sum(w.values()) - 1.0) < 1e-12,
+       str({n: round(w[n], 4) for n in names}))
+    eq = FS.wf_weights(names, {}, signs, mode=FS.WF_WEIGHT_EQUAL)
+    ok("全 0（tstats 缺失）回落等权，不除零",
+       all(abs(eq[n] - 0.25) < 1e-12 for n in names), str(eq))
+    ok("equal 开关显式 A/B → 严格 1/N",
+       all(abs(FS.wf_weights(names, tstats, signs,
+                             mode=FS.WF_WEIGHT_EQUAL)[n] - 0.25) < 1e-12
+           for n in names))
+    bad_mode = None
+    try:
+        FS.wf_weights(names, tstats, signs, mode="t")
+    except ValueError as exc:
+        bad_mode = exc
+    ok("未知权重口径直接 ValueError（不静默按等权）", bad_mode is not None,
+       str(bad_mode)[:60] if bad_mode else "未抛")
+
+    # ---- (b) grep：权重路径不得出现全样本量 ----
+    src_w = inspect.getsource(FS.wf_weights)
+    # 只扫**代码节点**，不扫 docstring —— 注释里写「不读 evald」不该被自己的
+    # 说明文字判红（上一版纯正则就吃了一次这个哑巴亏）。
+    banned = {"evald", "tmap", "cands", "factor_eval"}
+    fn_ast = ast.parse(src_w).body[0]
+    fn_ast.body = [
+        node for node in fn_ast.body
+        if not (isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str))]
+    used_names = {
+        node.id if isinstance(node, ast.Name) else node.attr
+        for node in ast.walk(fn_ast)
+        if isinstance(node, (ast.Name, ast.Attribute))}
+    ok("wf_weights 实际代码节点不含 evald/tmap/cands/factor_eval（AST 断言）",
+       not (used_names & banned), "命中=%s" % sorted(used_names & banned))
+    src_bw = inspect.getsource(FS.build_walk_forward)
+    wf_call_lines = [ln for ln in src_bw.splitlines() if "wf_weights(" in ln]
+    ok("build_walk_forward 里每处 wf_weights 调用的实参都不含全样本量",
+       len(wf_call_lines) >= 3
+       and not any(re.search(r"\b(evald|tmap|cands|tmapFullSample)\b", ln)
+                   for ln in wf_call_lines),
+       "%d 处" % len(wf_call_lines))
+
+    # ---- (c) 前视：逐股扰动 cut 后数据，safe 期 periodWeights 不变 ----
+    clean = SynthEnv(tmp, "n13_clean", n_dates=180)
+    per = SynthEnv(tmp, "n13_per", n_dates=180)
+    orig_wf = FS.wf_weights
+    try:
+        patch_loaders(clean)
+        build(clean)
+        evald_of(clean)
+        # 人为让两份 evald 的**全样本 t 相对比例**不同（buggy 版的污染来源）。
+        # 注意：只做整体缩放不够 —— 归一化后权重会抵消，buggy 版照样测不出。
+        # clean 用递增、per 用递减，权重分布必然不同。
+        def rewrite_full_t(path: str, reverse: bool) -> dict:
+            with open(path, encoding="utf-8") as fh:
+                doc_ = json.load(fh)
+            names_ = sorted((doc_.get("factors") or {}).keys())
+            for i_, n_ in enumerate(names_):
+                rank = (len(names_) - 1 - i_) if reverse else i_
+                doc_["factors"][n_].setdefault("rank_ic", {})["t_nw"] = 0.5 + 0.3 * rank
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(doc_, fh)
+            return doc_
+
+        evald_clean = rewrite_full_t(clean.eval_path, reverse=False)
+        base = scores_of(clean, evald_clean)
+        cut = str(base["periods"][-3]["icCutoff"])
+        idx = {str(d): i for i, d in enumerate(clean.dates)}
+        cut_i = idx[cut]
+        h = int(FS.wf_params()["horizon"])
+
+        patch_loaders(per)
+        per.corrupt_future(cut, factor=1.0, per_symbol_sigma=0.35)
+        build(per)
+        evald_of(per)
+        evald_per = rewrite_full_t(per.eval_path, reverse=True)
+        other = scores_of(per, evald_per)
+
+        t_clean = {c["name"]: c["t_nw"] for c in FS.load_candidates(evald_clean)}
+        t_per = {c["name"]: c["t_nw"] for c in FS.load_candidates(evald_per)}
+        ok("两份 evald 的全样本 t 确实不同（牙齿前提，不是空壳）",
+           any(abs(float(t_per.get(n) or 0) - float(t_clean.get(n) or 0)) > 1e-6
+               for n in t_clean),
+           "clean=%s / per=%s" % (list(t_clean.values())[:2],
+                                  list(t_per.values())[:2]))
+
+        pw_a = base.get("periodWeights") or []
+        pw_b = other.get("periodWeights") or []
+        ok("两个环境 periodWeights 期数一致", len(pw_a) == len(pw_b) and len(pw_a) > 0,
+           "%d / %d" % (len(pw_a), len(pw_b)))
+        safe = [i for i, p in enumerate(pw_a)
+                if idx.get(p["icCutoff"], 10 ** 9) + h <= cut_i]
+        ok("存在足够多的 safe 期（cutoff + h <= cut）", len(safe) >= 3,
+           "%d / %d 期" % (len(safe), len(pw_a)))
+        bad = [i for i in safe
+               if json.dumps(pw_a[i], sort_keys=True, ensure_ascii=False) !=
+               json.dumps(pw_b[i], sort_keys=True, ensure_ascii=False)]
+        ok("safe 期 periodWeights（含 tNw 与 weights）逐字不变（权重无前视）",
+           not bad, "不符的期=%s" % bad[:3])
+        # scores 本身在 safe 段也必须不变（权重改了一定会体现在这里）
+        before = base["scores"].index <= cut
+        ok("safe 段 scores 逐位不变",
+           max_abs_delta(base["scores"].loc[before],
+                         other["scores"].loc[before]) == 0.0)
+
+        # ---- (d) 牙齿：把权重改读全样本 t → safe 期权重必须变 ----
+        def buggy_factory(full_t):
+            def buggy(names_, tstats_, signs_, mode=FS.WF_WEIGHT_MODE):
+                polluted = {n: (full_t.get(n) or 0.0) for n in names_}
+                return orig_wf(names_, polluted, signs_, mode=mode)
+            return buggy
+
+        FS.wf_weights = buggy_factory(t_clean)
+        buggy_clean = scores_of(clean, evald_clean)
+        FS.wf_weights = buggy_factory(t_per)
+        buggy_per = scores_of(per, evald_per)
+        b_pw_a = buggy_clean.get("periodWeights") or []
+        b_pw_b = buggy_per.get("periodWeights") or []
+        b_bad = [i for i in safe
+                 if i < len(b_pw_a) and i < len(b_pw_b)
+                 and json.dumps(b_pw_a[i], sort_keys=True, ensure_ascii=False) !=
+                 json.dumps(b_pw_b[i], sort_keys=True, ensure_ascii=False)]
+        ok("牙齿：权重改读全样本 t → safe 期 periodWeights 变了（用例抓得到）",
+           len(b_bad) > 0, "不符的期=%s" % b_bad[:3])
+    finally:
+        FS.wf_weights = orig_wf
+        clean.cleanup()
+        per.cleanup()
+
+    # ---- (e) A/B：generate 落盘的 equal 开关 ----
+    env = SynthEnv(tmp, "n13_ab", n_dates=180)
+    try:
+        patch_loaders(env)
+        build(env)
+        evald = evald_of(env)
+        out_eq = os.path.join(tmp, "n13_equal.json")
+        res_eq = FS.generate(env.conn, eval_path=env.eval_path, out=out_eq,
+                             verbose=False, weight_mode=FS.WF_WEIGHT_EQUAL,
+                             run_robustness=False)
+        ok("weight_mode=equal 仍正常写盘", bool(res_eq.get("ok"))
+           and os.path.exists(out_eq))
+        with open(out_eq, encoding="utf-8") as fh:
+            p_eq = json.load(fh)
+        sel = p_eq.get("factors") or []
+        w_eq = p_eq.get("weights") or {}
+        ok("产物 weightMode=equal 且严格 1/N（A/B 开关落盘可见）",
+           p_eq.get("weightMode") == FS.WF_WEIGHT_EQUAL
+           and bool(sel) and all(abs(float(w_eq.get(n, -1)) - 1.0 / len(sel)) < 1e-12
+                                 for n in sel),
+           "mode=%s N=%d" % (p_eq.get("weightMode"), len(sel)))
+        ok("equal 模式 note 如实写「等权」（不冒充 t 加权）",
+           "等权" in str(p_eq.get("modeNote") or ""),
+           str(p_eq.get("modeNote"))[:60])
+    finally:
+        env.cleanup()
+
+
+# ────────────────────────────────────────────────────────────
+# [14] T10b：分层冲击段 / 两套口径不串味 / 主判定用分层
+# ────────────────────────────────────────────────────────────
+def case_liquidity_stress_payload(tmp: str) -> None:
+    print("\n[14] T10b 落盘：liquidityStress 段 / 统一费率不覆盖 / 主判定分层")
+    env = SynthEnv(tmp, "n14_liq", n_dates=140)
+    out = os.path.join(tmp, "n14_liq.json")
+    before = prod_guard.snapshot()
+    try:
+        patch_loaders(env)
+        build(env)
+        evald_of(env)
+        axis = [str(d) for d in TS.panel_dates_fast(env.conn)]
+        # 污染：买入日 volume=6e9 > cap 5e9，必须被计数并压最差档
+        env.volume.loc[axis[-9], str(env.symbols[0])] = 6.0e9
+        res = FS.generate(env.conn, eval_path=env.eval_path, out=out,
+                          verbose=False, run_robustness=False)
+        ok("带污染样本仍正常写盘", bool(res.get("ok")) and os.path.exists(out))
+        with open(out, encoding="utf-8") as fh:
+            p = json.load(fh)
+
+        ls = p.get("liquidityStress") or {}
+        ok("liquidityStress 段齐（basis/verdict/net1/net2/nLiquidityCapped/tierDistribution）",
+           ls.get("basis") == "tiered-impact"
+           and all(k in ls for k in ("verdict", "net1", "net2", "tNw2",
+                                     "costed", "doubled", "nLiquidityCapped",
+                                     "nUnrated", "multipliers", "tierDistribution")),
+           str(sorted(ls)[:8]))
+        ok("nLiquidityCapped>=1（真实 generate 路径确实接了污染防护）",
+           int(ls.get("nLiquidityCapped") or 0) >= 1,
+           str(ls.get("nLiquidityCapped")))
+        ok("五档倍率按差→好 3/1.5/1/0.7/0.5",
+           list(ls.get("multipliers") or []) == [3.0, 1.5, 1.0, 0.7, 0.5],
+           str(ls.get("multipliers")))
+        dist = ls.get("tierDistribution") or []
+        ok("tierDistribution 五档齐全且 share 之和≈1",
+           len(dist) == 5
+           and [int(d["tier"]) for d in dist] == [0, 1, 2, 3, 4]
+           and abs(sum(float(d.get("share") or 0) for d in dist) - 1.0) < 1e-6,
+           str([d.get("share") for d in dist]))
+
+        # 统一费率三处字段一字不串味
+        cost = p.get("cost") or {}
+        slip = (cost.get("rates") or {}).get("slippage") or {}
+        ok("cost 段仍是统一费率 10bp/边（未被分层倍率污染）",
+           abs(float(slip.get("buy") or -1) - TC.SLIPPAGE_BPS / 10000.0) < 1e-15
+           and abs(float(slip.get("sell") or -1) - TC.SLIPPAGE_BPS / 10000.0) < 1e-15,
+           "buy=%s sell=%s" % (slip.get("buy"), slip.get("sell")))
+        cv = (p.get("validation") or {}).get("costed") or {}
+        ok("validation.costed 仍记统一费率判定（与分层 verdict 分列）",
+           cv.get("verdict") == ls.get("uniformCostedVerdict"),
+           "uniform=%s / tiered=%s" % (cv.get("verdict"),
+                                        (ls.get("costed") or {}).get("verdict")))
+        net_uni = float(cv.get("netTop10Annual") or 0.0)
+        net_tier = float(ls.get("net1") or 0.0)
+        ok("分层净年化与统一费率确实不同（分层口径真的生效，不是复制粘贴）",
+           abs(net_uni - net_tier) > 1e-9,
+           "uniform=%+.6f / tiered=%+.6f" % (net_uni, net_tier))
+
+        sens = p.get("costSensitivity") or {}
+        ok("costSensitivity 主 verdict = 分层 verdict、basis=tiered-impact",
+           sens.get("basis") == "tiered-impact"
+           and sens.get("verdict") == ls.get("verdict"),
+           "%s / %s" % (sens.get("verdict"), ls.get("verdict")))
+        ok("costSensitivity.uniformVerdict 单独保留统一费率判定",
+           sens.get("uniformVerdict") == cv.get("verdict")
+           and (sens.get("uniform") or {}).get("basis") == "uniform-rate",
+           "uniform=%s" % sens.get("uniformVerdict"))
+        gate = p.get("evidenceGate") or {}
+        ok("evidenceGate.basis=tiered-impact 且 uniformVerdicts 留档",
+           gate.get("basis") == "tiered-impact"
+           and (gate.get("uniformVerdicts") or {}).get("costed") == cv.get("verdict"),
+           "level=%s basis=%s" % (gate.get("level"), gate.get("basis")))
+
+        allowed = {"pass", "weak", "fail", "insufficient"}
+        verdicts = {
+            "tiered": ls.get("verdict"),
+            "tieredCosted": (ls.get("costed") or {}).get("verdict"),
+            "uniformCosted": cv.get("verdict"),
+            "sensitivity": sens.get("verdict"),
+            "uniformSensitivity": sens.get("uniformVerdict"),
+            "gateLevel": gate.get("level"),
+        }
+        ok("所有 verdict 都是小写英文值域 pass|weak|fail|insufficient",
+           all(v in allowed for v in verdicts.values()), str(verdicts))
+
+        # 定向注入：统一费率全 pass、分层 fail → 主门槛必须 fail（不许被盖）
+        forced = FS.aggregate_evidence(
+            {"ok": True, "missingOpen": 0, "missingClose": 0, "nFwdMismatch": 0},
+            {"verdict": "pass", "gate": {"passed": True}},
+            {"verdict": "pass"},
+            {"verdict": "pass"},
+            liquidity={"costed": {"verdict": "fail"}, "verdict": "fail"})
+        ok("牙齿：统一费率全 pass 但分层 fail → evidenceGate=fail（不亮绿）",
+           forced.get("level") == "fail" and forced.get("passed") is False
+           and forced.get("basis") == "tiered-impact",
+           "level=%s failed=%s" % (forced.get("level"), forced.get("failed")))
+        ok("注入未碰生产 data/", not prod_guard.diff(before),
+           str(prod_guard.diff(before)[:4]))
+    finally:
+        env.cleanup()
+
+
 def main() -> int:
     tmp = tempfile.mkdtemp(prefix="score_wf_test_")
     t0 = time.time()
@@ -1050,6 +1353,8 @@ def main() -> int:
         case_robustness_reuses_cutoff(tmp)
         case_volume_wired(tmp)
         case_exit_code_mapping(tmp)
+        case_t_half_weights(tmp)
+        case_liquidity_stress_payload(tmp)
     finally:
         restore_loaders()
         shutil.rmtree(tmp, ignore_errors=True)

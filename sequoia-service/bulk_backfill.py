@@ -332,6 +332,23 @@ def write_progress(**kw):
 
 UNIVERSE_CACHE = os.path.join(HERE, "data", "universe.json")
 
+# 写生产声明（供 tests/isolation_scan.py 默认拒绝校验）。
+# 每条理由必须说明「为什么它不能隔离」，含糊理由会被判红。
+__WRITE_PROD__ = (
+    ("write_progress", "PROGRESS",
+     "断点续传进度 data/backfill_progress.json：scheduler 起的是短命子进程，"
+     "进度必须落在生产 data 目录才能被下一轮读到并续跑，写临时目录等于每轮从零开始；"
+     "本脚本是直接执行的回填 CLI，无 --db 形参、不在 pipeline 调用图内，按设计写生产"),
+    ("get_universe", "UNIVERSE_CACHE",
+     "全市场清单缓存 data/universe.json（20 小时有效）：每轮子进程都要重新拉新浪 5000+ 只，"
+     "没有跨进程共享的生产缓存就是每轮多花 15 秒且更容易被限流；"
+     "本脚本是回填 CLI、无 --db 形参、不在 pipeline 调用图内，按设计写生产"),
+    ("main", "DB",
+     "行情库 data/sequoia_v2.db：本脚本的职责就是把真实 K 线写进生产行情库，"
+     "隔离后回填结果无处落地、整个数据链路断掉；库路径是模块常量、无 --db 形参，"
+     "写生产前还经 io_bindings.confirm_prod_write 二次确认，不可隔离"),
+)
+
 
 def get_universe(max_age_hours=20):
     """全市场上市 A 股清单（纯代码, 名称, baostock码）。
@@ -484,6 +501,8 @@ def main():
     ap.add_argument("--since", default=None,
                     help="回填起点 YYYY-MM-DD（如 2021-01-01 拿长历史）；不传则沿用 %s" % START_DATE)
     ap.add_argument("--probe", action="store_true", help="只探测 baostock 是否已解封，不拉数据")
+    ap.add_argument("--yes", action="store_true",
+                    help="确认直接写入生产 data/sequoia_v2.db（非交互环境必须显式给）")
     args = ap.parse_args()
 
     if args.since:
@@ -497,6 +516,13 @@ def main():
 
     if args.probe:
         raise SystemExit(probe_baostock())
+
+    # T13 P2：本脚本按设计直接写生产库，没有 db 形参可隔离。误在 CI 里被调起来
+    # 就是灾难（会真去拉全市场行情并写进去），所以非交互环境必须显式 --yes。
+    import io_bindings
+    if not io_bindings.confirm_prod_write([DB], prog="bulk_backfill.py",
+                                          yes=args.yes):
+        raise SystemExit(2)
 
     if args.source == "baostock":
         if args.workers != 1:

@@ -64,6 +64,22 @@ api.freshness = FRESH_FIXTURE;
 api.rolling = ROLL_FIXTURE;
 api.evalAsOf = '2026-11-10';
 
+/* T10c：主判定口径的 payload 必须显式构造，不能依赖生产 factor_score.json
+   恰好有/没有 liquidityStress —— 产物一更新，靠偶然状态的测试就会假红。
+   这里给一份「分层 fail、统一费率 pass」的对照，正好验证主判定不被并列字段盖掉。 */
+const LAYERED_FIXTURE = {
+  basis: 'tiered-impact', verdict: 'fail', net1: 0.0512, net2: -0.0203,
+  nLiquidityCapped: 3, multipliers: [3, 1.5, 1, 0.7, 0.5],
+  costed: { verdict: 'fail', netTop10Annual: 0.0512, netTopSpreadAnnual: 0.18,
+            n_trades: 520, gate: { passed: true, actual: 520, requiredTrades: 50 } },
+  doubled: { verdict: 'fail', netTop10Annual: -0.0203 }
+};
+api.liquidityStress = LAYERED_FIXTURE;
+api.evidenceGate = { basis: 'tiered-impact', passed: false, level: 'fail',
+  failed: ['分层扣费后：fail', '分层费用翻倍：fail'],
+  uniformVerdicts: { costed: 'pass', sensitivity: 'pass' },
+  note: '主判定用分层冲击成本' };
+
 function el(id) {
   return {
     id, _html: '', textContent: '', value: '', className: '', dataset: {},
@@ -302,6 +318,7 @@ setTimeout(() => {
     delete legacy.settlement;
     delete legacy.costSensitivity;
     delete legacy.robustness;
+    delete legacy.liquidityStress;            // T10c：主口径字段也必须删掉
     delete legacy.evidenceGate;
     if (legacy.validation) delete legacy.validation.costed;
     if (legacy.validation) delete legacy.validation.icCostNote;
@@ -315,8 +332,9 @@ setTimeout(() => {
     ok(nodes.pkVerdict.textContent.includes('尚未计算') &&
        !nodes.pkVerdict.textContent.includes('通过了基础检验'),
        '旧版后端无扣费字段时横幅不许亮绿灯');
-    ok(nodes.pkVerdict.textContent.includes('扣费后验证尚未计算'),
-       '旧版后端明说扣费后验证尚未计算', nodes.pkVerdict.textContent.slice(0, 40));
+    ok(nodes.pkVerdict.textContent.includes('分层冲击成本口径尚未计算'),
+       '旧版后端明说分层口径尚未计算（不拿统一费率顶替主判定）',
+       nodes.pkVerdict.textContent.slice(0, 50));
 
     sandbox.renderRolling({ ...legacy, freshness: FRESH_FIXTURE });
     ok(strip(nodes.rollBox.innerHTML).includes('扣费后口径尚未计算'),
@@ -330,56 +348,129 @@ setTimeout(() => {
      '警示清单写清 IC 毛口径 / 成本档位 / 滑点假设三层口径');
 
   (function () {
-    /* 全绿只在四道门都过时才允许出现 */
-    const passAll = {
-      validation: { t_nw: 6.74, oos: null,
-        costed: { verdict: 'pass', netTop10Annual: 0.123,
-                  gate: { passed: true, actual: 520, requiredTrades: 50 } } },
-      oos: { verdict: 'pass' },
-      costSensitivity: { verdict: 'pass', doubled: { netTop10Annual: 0.045 } },
-      robustness: { verdict: 'pass' }
-    };
-    sandbox.renderVerdict(passAll);
-    ok(nodes.pkVerdict.textContent.includes('通过了基础检验与扣费后检验'),
-       '四道门全过才亮绿灯', nodes.pkVerdict.textContent.slice(0, 40));
+    /* T10c：新后端 payload 显式构造，不依赖生产 JSON 是否有主口径字段。
+       `modern()` 返回「四道门全过」的基准，各用例只改一处。 */
+    function modern() {
+      return {
+        validation: { t_nw: 6.74, costed: { verdict: 'pass', netTop10Annual: 0.123,
+          netTopSpreadAnnual: 0.18, n_trades: 520,
+          gate: { passed: true, actual: 520, requiredTrades: 50 } } },
+        oos: { verdict: 'pass' },
+        cost: { rates: { slippage: { buy: 0.001, sell: 0.001 } } },
+        costSensitivity: { verdict: 'pass', uniformVerdict: 'pass',
+          doubled: { netTop10Annual: 0.045 } },
+        robustness: { verdict: 'pass' },
+        liquidityStress: { basis: 'tiered-impact', verdict: 'pass',
+          net1: 0.111, net2: 0.040,
+          costed: { verdict: 'pass', netTop10Annual: 0.111,
+                    netTopSpreadAnnual: 0.18, n_trades: 520,
+                    gate: { passed: true, actual: 520, requiredTrades: 50 } },
+          doubled: { verdict: 'pass', netTop10Annual: 0.040 } },
+        evidenceGate: { basis: 'tiered-impact', passed: true, level: 'pass',
+          uniformVerdicts: { costed: 'pass', sensitivity: 'pass' } }
+      };
+    }
+
+    sandbox.renderVerdict(modern());
+    ok(nodes.pkVerdict.textContent.includes('通过了基础检验与分层冲击成本扣费后检验'),
+       '四道门全过才亮绿灯（且文案写明分层口径）',
+       nodes.pkVerdict.textContent.slice(0, 50));
 
     /* 样本不足：哪怕 IC 显著 + 前后段通过，也只能降级 */
-    sandbox.renderVerdict({ validation: { t_nw: 9.0, costed: {
-      verdict: 'insufficient', n_trades: 12,
-      gate: { passed: false, actual: 12, requiredTrades: 50 } } }, oos: { verdict: 'pass' } });
-    const ins = nodes.pkVerdict.textContent;
-    ok(ins.includes('样本不足 12 笔') && ins.includes('50 笔') &&
-       ins.includes('不能判定有效') && !ins.includes('通过'),
-       '样本 <50 笔时单独降级，不亮绿灯', ins.slice(0, 60));
+    {
+      const p = modern();
+      p.liquidityStress.costed.verdict = 'insufficient';
+      p.liquidityStress.costed.n_trades = 12;
+      p.liquidityStress.costed.gate = { passed: false, actual: 12, requiredTrades: 50 };
+      sandbox.renderVerdict(p);
+      const ins = nodes.pkVerdict.textContent;
+      ok(ins.includes('分层冲击成本样本不足 12 笔') && ins.includes('50 笔') &&
+         ins.includes('不能判定有效') && !ins.includes('通过'),
+         '分层口径样本 <50 笔时单独降级，不亮绿灯', ins.slice(0, 60));
+    }
 
-    /* 费用翻倍不成立 / 参数簇失败 */
-    sandbox.renderVerdict({ validation: { t_nw: 9.0, costed: {
-      verdict: 'pass', gate: { passed: true } } }, oos: { verdict: 'pass' },
-      costSensitivity: { verdict: 'fail' } });
-    ok(nodes.pkVerdict.textContent.includes('不可用'),
-       '费用×2 判定 fail 时横幅明说不可用');
-    sandbox.renderVerdict({ validation: { t_nw: 9.0, costed: {
-      verdict: 'pass', gate: { passed: true } } }, oos: { verdict: 'pass' },
-      robustness: { verdict: 'fail' } });
-    ok(nodes.pkVerdict.textContent.includes('不可用'),
-       '参数簇稳健性 fail 时横幅明说不可用');
+    /* QA 防御性场景：level=insufficient，但 actual=520 >= required=50。
+       页面不能写出「样本不足 520 笔（门槛 50 笔）」这种自相矛盾文案。 */
+    {
+      const p = modern();
+      p.liquidityStress.costed.verdict = 'insufficient';
+      p.liquidityStress.costed.n_trades = 520;
+      p.liquidityStress.costed.gate = { passed: false, actual: 520, requiredTrades: 50 };
+      p.evidenceGate = { basis: 'tiered-impact', passed: false,
+        level: 'insufficient', failed: ['证据不足'] };
+      sandbox.renderVerdict(p);
+      const t = nodes.pkVerdict.textContent;
+      ok(!t.includes('样本不足') && t.includes('证据不足') &&
+         t.includes('不能判定有效') && !t.includes('通过了基础检验'),
+         'insufficient 但计数达标时不写自相矛盾的「样本不足」文案', t.slice(0, 60));
+    }
 
-    /* KPI 有值时按百分比显示，不能出现 NaN */
-    sandbox.renderKpis({ validation: { horizon: 5, costed: {
-      netTop10Annual: 0.123, n_trades: 520, verdict: 'pass' } },
-      costSensitivity: { verdict: 'weak', doubled: { netTop10Annual: 0.045 } },
-      oos: { verdict: 'pass' }, factors: [] });
-    const k2 = nodes.pkKpis.innerHTML;
-    ok(k2.includes('+12.30%') && k2.includes('+4.50%') && k2.includes('偏弱') &&
-       !k2.includes('NaN'), '新字段齐全时显示净年化与费用翻倍判定', strip(k2).slice(-120));
+    /* 分层费用翻倍不成立 / 参数簇失败 */
+    {
+      const p = modern();
+      p.liquidityStress.verdict = 'fail';
+      p.liquidityStress.doubled.verdict = 'fail';
+      p.costSensitivity.verdict = 'fail';
+      sandbox.renderVerdict(p);
+      ok(nodes.pkVerdict.textContent.includes('不可用') &&
+         nodes.pkVerdict.textContent.includes('分层冲击成本下检验未通过'),
+         '分层费用×2 判定 fail 时横幅明说不可用');
+    }
+    {
+      const p = modern();
+      p.robustness.verdict = 'fail';
+      sandbox.renderVerdict(p);
+      ok(nodes.pkVerdict.textContent.includes('不可用'),
+         '参数簇稳健性 fail 时横幅明说不可用');
+    }
+
+    /* 主判定牙齿：统一费率全 pass，但分层 fail → 不许亮绿 */
+    {
+      const p = modern();
+      p.liquidityStress.verdict = 'fail';
+      p.liquidityStress.costed.verdict = 'fail';
+      p.evidenceGate.passed = false;
+      p.evidenceGate.level = 'fail';
+      sandbox.renderVerdict(p);
+      const t = nodes.pkVerdict.textContent;
+      ok(t.includes('不可用') && t.includes('统一费率结果为 成立') &&
+         !t.includes('通过了基础检验'),
+         '统一费率 pass 但分层 fail → 只并列展示，主判定不亮绿', t.slice(0, 70));
+    }
+
+    /* 字段缺失牙齿：有统一费率、缺 liquidityStress → 不许亮绿 */
+    {
+      const p = modern();
+      delete p.liquidityStress;
+      sandbox.renderVerdict(p);
+      ok(nodes.pkVerdict.textContent.includes('分层冲击成本口径尚未计算') &&
+         !nodes.pkVerdict.textContent.includes('通过了基础检验'),
+         '只有统一费率、缺主口径字段时不得亮绿');
+    }
+
+    /* KPI：主卡读分层，统一费率并列；不能出现 NaN */
+    {
+      const p = modern();
+      sandbox.renderKpis(p);
+      const k2 = strip(nodes.pkKpis.innerHTML);
+      ok(k2.includes('分层冲击成本 · 主判定') && k2.includes('+11.10%') &&
+         k2.includes('统一费率 +12.30%（并列）') &&
+         k2.includes('+4.00%') && k2.includes('+4.50%') && !k2.includes('NaN'),
+         'KPI 主卡显示分层净年化，统一费率并列展示', k2.slice(0, 180));
+    }
 
     /* 滚动卡：净口径小结必须存在，且绝不把原始 IC 端上来 */
     sandbox.renderRolling({ rolling: ROLL_FIXTURE, freshness: FRESH_FIXTURE,
-      validation: { costed: { netTopSpreadAnnual: 0.18, n_trades: 520 } },
-      costSensitivity: { verdict: 'pass', doubled: { netTop10Annual: 0.09 } } });
+      validation: { costed: { netTop10Annual: 0.123 } },
+      liquidityStress: { basis: 'tiered-impact', verdict: 'pass',
+        net1: 0.111, net2: 0.040,
+        costed: { verdict: 'pass', netTopSpreadAnnual: 0.18, n_trades: 520 },
+        doubled: { verdict: 'pass', netTop10Annual: 0.09 } },
+      costSensitivity: { verdict: 'pass' } });
     const r2 = strip(nodes.rollBox.innerHTML);
-    ok(r2.includes('扣费后十分组价差年化 +18.00%') && r2.includes('费用×2 后 +9.00%'),
-       '滚动卡净口径小结显示价差 / 样本 / 费用翻倍', r2.slice(100, 230));
+    ok(r2.includes('分层冲击成本（主判定）扣费后十分组价差年化 +18.00%') &&
+       r2.includes('费用×2 后 +9.00%'),
+       '滚动卡小结写明分层主判定并显示价差 / 样本 / 费用翻倍', r2.slice(100, 250));
     ok(!nodes.rollBox.innerHTML.includes('-0.0481') && r2.includes('平均有效 IC'),
        '加净口径后仍不读原始 IC、平均 IC 仍为有效 IC');
   })();
@@ -395,6 +486,19 @@ setTimeout(() => {
     ok(withGate.includes('证据门槛') && withGate.includes('样本不足') &&
        withGate.includes('已有告警'),
        'evidenceGate 可选行追加在 warnings 之后，两者并存');
+    ok(!withGate.includes('主判定成本模型'),
+       '旧 evidenceGate 无 basis 时不声称用了分层口径');
+
+    /* T10c：basis=tiered-impact 时这行要说出主判定成本模型与并列口径 */
+    const layered = sandbox.window.fkFresh.detailHtml({ warnings: [],
+      evidenceGate: { passed: false, level: 'fail',
+        failed: ['分层费用翻倍：fail'], basis: 'tiered-impact',
+        uniformVerdicts: { costed: 'pass', sensitivity: 'pass' } } }, {});
+    ok(layered.includes('主判定成本模型：分层冲击成本') &&
+       layered.includes('3/1.5/1/0.7/0.5') &&
+       layered.includes('统一费率仅并列展示') &&
+       layered.includes('统一费率并列：扣费后 pass'),
+       'evidenceGate 带 basis 时显示主判定模型 + 统一费率并列值');
   })();
 
   console.log('\n横幅：' + verdict);

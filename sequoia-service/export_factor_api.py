@@ -68,7 +68,12 @@ def panel_stats(db: Optional[str] = None,
     """
     own = False
     if conn is None:
-        conn = sqlite3.connect(db or DB)
+        # P2 修复：db 为空时**报错**，绝不静默回落到生产 DB。静默回落是最坏的失败
+        # 模式——不报错、却把统计/写入落到错误的库。调用方必须显式给 db 或 conn。
+        if not db:
+            raise ValueError(
+                "panel_stats 需要显式 db 或 conn：拒绝在未指定目标库时回落到生产 DB")
+        conn = sqlite3.connect(db)
         own = True
     out: Dict[str, Any] = {}
     try:
@@ -373,13 +378,33 @@ def main() -> int:
     ap.add_argument("--rolling", default=None, help="factor_rolling.json 路径")
     args = ap.parse_args()
 
-    res = export(db=args.db, eval_path=args.eval_path, seg_path=args.seg_path,
-                 out=args.out, factor_time=args.factor_time,
-                 rolling_path=args.rolling, verbose=True)
-    if not res.get("ok"):
-        print(res.get("reason") or "导出失败")
-        return 1
-    return 0
+    # T12 缺口 2：独立 CLI 的 --db 必须驱动落盘路径，否则 `--db <临时库>` 也会把
+    # factor_api.json / 读到的 eval/seg 指到生产 data/。整段包在 try/finally，
+    # 无论正常返回还是抛异常都必然还原。
+    import io_bindings
+    _default_eval, _default_seg, _default_out = EVAL, SEG, OUT
+    tok = io_bindings.bind_for_db(args.db)
+    try:
+        # argparse 在 add_argument 时就把默认值冻结成生产路径（且这里是相对路径
+        # "data/xxx.json"），post-parse 改模块全局不会反映到 args.*；`python
+        # export_factor_api.py` 时 io_bindings 里 `import export_factor_api` 得到的
+        # 还是另一份模块对象。故三个路径统一用 resolve_out 显式换算。
+        if args.eval_path == _default_eval:
+            args.eval_path = io_bindings.resolve_out(args.db, _default_eval)
+        if args.seg_path == _default_seg:
+            args.seg_path = io_bindings.resolve_out(args.db, _default_seg)
+        if args.out == _default_out:
+            args.out = io_bindings.resolve_out(args.db, _default_out)
+
+        res = export(db=args.db, eval_path=args.eval_path, seg_path=args.seg_path,
+                     out=args.out, factor_time=args.factor_time,
+                     rolling_path=args.rolling, verbose=True)
+        if not res.get("ok"):
+            print(res.get("reason") or "导出失败")
+            return 1
+        return 0
+    finally:
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

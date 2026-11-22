@@ -533,14 +533,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prm = {"horizon": args.horizon, "minStocks": args.min_stocks,
            "nGroups": args.groups, "nwLag": args.nw_lag,
            "rollStep": args.step, "rollSelectWindow": args.window}
-    conn = sqlite3.connect(args.db, timeout=120)
+    # T12 缺口 2：独立 CLI 的 --db 必须驱动落盘路径（否则 --out 默认写生产）。
+    import io_bindings
+    _default_out = OUT_DEFAULT              # argparse 已冻结到生产默认
+    tok = io_bindings.bind_for_db(args.db)
     try:
-        res = run(conn, prm, out=args.out, verbose=not args.quiet)
+        # argparse 冻结了 --out 默认；用户没显式覆盖时指向 db 同级。这里必须用
+        # resolve_out 而不是「读模块全局」——`python rolling_eval.py` 时 __main__
+        # 与 io_bindings 里 import 到的 rolling_eval 是两个不同模块对象，bind 改的
+        # 是后者，读 __main__ 的全局拿到的仍是生产路径。
+        if args.out == _default_out:
+            args.out = io_bindings.resolve_out(args.db, _default_out)
+        conn = sqlite3.connect(args.db, timeout=120)
+        try:
+            res = run(conn, prm, out=args.out, verbose=not args.quiet)
+        finally:
+            conn.close()
+        if not res.get("ok"):
+            print("！！ %s" % res.get("reason"), file=sys.stderr)
+        return int(res.get("code", 0))
     finally:
-        conn.close()
-    if not res.get("ok"):
-        print("！！ %s" % res.get("reason"), file=sys.stderr)
-    return int(res.get("code", 0))
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

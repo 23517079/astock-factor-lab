@@ -42,6 +42,22 @@ DATA_DIR = os.path.join(HERE, "data")
 STATE_PATH = os.path.join(DATA_DIR, "scheduler_state.json")
 LOG_PATH = os.path.join(DATA_DIR, "scheduler.log")
 
+# 写生产声明（供 tests/isolation_scan.py 默认拒绝校验）。
+# 每条理由必须说明「为什么它不能隔离」，含糊理由会被判红。
+__WRITE_PROD__ = (
+    ("_log", "LOG_PATH",
+     "调度日志 data/scheduler.log：常驻服务进程唯一的诊断出口，运维要直接 tail 生产文件，"
+     "写临时目录等于日志随进程消失、排障时无从追溯；"
+     "本模块是应用服务、无 --db 形参、不在 pipeline 调用图内，不可隔离"),
+    ("_save_state", "STATE_PATH",
+     "调度状态 data/scheduler_state.json：进程重启后据此判断「今天跑过没有」，"
+     "必须跨重启持久才有效，写临时目录会让每次重启都重跑一遍 11 分钟的因子链路；"
+     "本模块是应用服务、无 --db 形参、不在 pipeline 调用图内，不可隔离"),
+    ("save_cfg", "self.cfg_path",
+     "调度配置 data/scheduler_config.json（构造器可注入自定义路径）：页面「设置」保存的"
+     "持久配置，重启后要生效；本模块是应用服务、无 --db 形参、不在 pipeline 调用图内，不可隔离"),
+)
+
 # 因子重算的硬超时。实测全链路 ~11 分钟（含滚动验证），冷启动首次 ~4 分钟，
 # 给到 60 分钟是「宁可报超时，也不要挂一个僵尸子进程占着锁」。
 FACTOR_TIMEOUT = 60 * 60

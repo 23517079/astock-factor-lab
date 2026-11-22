@@ -111,20 +111,39 @@ def merge(main_path: str, recent_path: str) -> Dict[str, Any]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="合并两版推荐结果（可选，thin wrapper）")
+    # T13 P1-8：原来这个脚本连 --db 都没有，`--main` 默认写死生产
+    # factor_score.json —— 用临时库跑一次就把生产推荐结果改掉了。
+    ap.add_argument("--db", default=os.path.join(os.path.dirname(
+        os.path.abspath(__file__)), "data", "sequoia_v2.db"))
     ap.add_argument("--main", default="data/factor_score.json")
     ap.add_argument("--recent", default="data/picks_recent.json")
     args = ap.parse_args()
+    # T13 穿库修复：独立 CLI 必须跟随 --db。没有这层绑定时，`--db <临时库>`
+    # 只换了主库，产物仍按模块常量写进生产 data/ —— 临时库的结论会覆盖真结论。
+    # bind 放在 try 之外：fail-closed 抛错时没有 token 可还，塞进 try 只会误导。
+    # --recent "" 表示显式跳过合并，resolve_out 会原样放行。
+    import io_bindings
+    _default_main = "data/factor_score.json"
+    _default_recent = "data/picks_recent.json"
+    tok = io_bindings.bind_for_db(args.db)
+    try:
+        if args.main == _default_main:
+            args.main = io_bindings.resolve_out(args.db, _default_main)
+        if args.recent == _default_recent:
+            args.recent = io_bindings.resolve_out(args.db, _default_recent)
 
-    res = merge(args.main, args.recent)
-    if not res.get("ok"):
-        print("！！ %s" % res.get("reason"))
-        return 1
-    if not res.get("merged"):
-        print("跳过：%s" % res.get("reason"))
+        res = merge(args.main, args.recent)
+        if not res.get("ok"):
+            print("！！ %s" % res.get("reason"))
+            return 1
+        if not res.get("merged"):
+            print("跳过：%s" % res.get("reason"))
+            return 0
+        print("已合并 → %s：对照组合 %d 个因子，剔除已失效 %d 个"
+              % (args.main, res["factors"], len(res["dropped"])))
         return 0
-    print("已合并 → %s：对照组合 %d 个因子，剔除已失效 %d 个"
-          % (args.main, res["factors"], len(res["dropped"])))
-    return 0
+    finally:
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

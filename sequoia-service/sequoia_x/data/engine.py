@@ -53,6 +53,32 @@ def _bs_fetch_batch(tasks: list) -> list:
     return results
 
 
+# 写生产声明（供 sequoia-service/tests/isolation_scan.py 默认拒绝校验）。
+# `self.db_path` 来自注入的 Settings.db_path（生产行情库）。
+# 注意：_get_last_date / get_ohlcv / get_local_symbols 是只读 SELECT，
+# 写能力只是 sqlite3.connect 的静态误报；真正的写是 _init_db / sync_today_bulk / backfill。
+__WRITE_PROD__ = (
+    ("_init_db", "self.db_path",
+     "建表建索引：数据引擎是常驻应用组件，库路径由构造注入的 Settings 给出、没有 --db 形参，"
+     "隔离后写入的行情与页面读的库不是同一个，整个数据服务失去意义，不可隔离"),
+    ("_get_last_date", "self.db_path",
+     "只读路径：SELECT MAX(date) 判断断点，写能力来自 sqlite3.connect 的误报；"
+     "库路径由构造注入的 Settings 给出、无 --db 形参，不可隔离"),
+    ("get_ohlcv", "self.db_path",
+     "只读路径：pd.read_sql 取单只票历史 K 线，写能力来自 sqlite3.connect 的误报；"
+     "库路径由构造注入的 Settings 给出、无 --db 形参，不可隔离"),
+    ("sync_today_bulk", "self.db_path",
+     "行情落库：日增量同步的职责就是把真实 K 线写进生产行情库，"
+     "库路径由构造注入的 Settings 给出、无 --db 形参，隔离后同步结果无处落地，不可隔离"),
+    ("backfill", "self.db_path",
+     "历史回填：把长区间真实 K 线写进生产行情库，"
+     "库路径由构造注入的 Settings 给出、无 --db 形参，隔离后回填结果无处落地，不可隔离"),
+    ("get_local_symbols", "self.db_path",
+     "只读路径：SELECT DISTINCT symbol 报本地覆盖度，写能力来自 sqlite3.connect 的误报；"
+     "库路径由构造注入的 Settings 给出、无 --db 形参，不可隔离"),
+)
+
+
 class DataEngine:
     """行情数据引擎，负责 SQLite 存储和 baostock 数据同步。"""
 

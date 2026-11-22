@@ -57,6 +57,35 @@ RESULTS_PATH = os.path.join(DATA_DIR, "scan_results.json")
 PROGRESS_PATH = os.path.join(DATA_DIR, "backfill_progress.json")
 BACKTEST_PATH = os.path.join(DATA_DIR, "backtest_results.json")
 
+# 写生产声明（供 tests/isolation_scan.py 默认拒绝校验）。
+# 每条理由必须说明「为什么它不能隔离」，含糊理由会被判红。
+# 注意：DB_PATH 这 6 处全是 SELECT（读路径），写能力是 sqlite3.connect 的静态误报；
+# 真正的写只有 RESULTS_PATH / BACKTEST_PATH 两处。
+__WRITE_PROD__ = (
+    ("load_names", "DB_PATH",
+     "只读路径：SELECT symbol_meta 填名称缓存，写能力来自 sqlite3.connect 的误报；"
+     "本模块是 HTTP 应用服务、无 --db 形参、库由 SEQUOIA_DB 指定，不可隔离"),
+    ("_sample_dates", "DB_PATH",
+     "只读路径：SELECT DISTINCT date 抽回测样本日，写能力来自 sqlite3.connect 的误报；"
+     "本模块是 HTTP 应用服务、无 --db 形参，不可隔离"),
+    ("do_backtest", "DB_PATH",
+     "只读路径：`with sqlite3.connect(DB_PATH) as src, sqlite3.connect(tmp) as dst` 里 "
+     "DB_PATH 只作 src 做 SELECT，CREATE/INSERT 全落在 tempfile 临时库（已归 EXEMPT）；"
+     "写能力来自 sqlite3.connect 的误报，本模块是 HTTP 应用服务、无 --db 形参，不可隔离"),
+    ("do_GET", "DB_PATH",
+     "只读路径：/api/backfill/progress 与 /api/kline/latest 只做 SELECT，"
+     "写能力来自 sqlite3.connect 的误报；本模块是 HTTP 应用服务、无 --db 形参，不可隔离"),
+    ("health", "DB_PATH",
+     "只读路径：/health 取 MAX(date) 报新鲜度，写能力来自 sqlite3.connect 的误报；"
+     "本模块是 HTTP 应用服务、无 --db 形参，不可隔离"),
+    ("do_scan", "RESULTS_PATH",
+     "扫描结果 data/scan_results.json：页面直接静态读这个文件，必须落在生产 data 目录"
+     "才与 DB_PATH 同源；本模块是 HTTP 应用服务、无 --db 形参、不在 pipeline 调用图内，不可隔离"),
+    ("do_backtest", "BACKTEST_PATH",
+     "回测结果 data/backtest_results.json：页面直接静态读这个文件，必须落在生产 data 目录"
+     "才与 DB_PATH 同源；本模块是 HTTP 应用服务、无 --db 形参、不在 pipeline 调用图内，不可隔离"),
+)
+
 # 策略注册表： (key, class, 显示名, 分组, 说明)
 STRATEGY_REGISTRY = [
     ("ma_volume", MaVolumeStrategy, "均线放量突破", "趋势与突破", "均线多头 + 放量突破"),

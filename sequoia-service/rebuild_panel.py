@@ -139,145 +139,156 @@ def main() -> int:
     ap.add_argument("--no-swap", action="store_true", help="只写新表，不替换旧表")
     ap.add_argument("--commit-every", type=int, default=COMMIT_EVERY)
     args = ap.parse_args()
-
-    t_all = time.time()
-    factor_names = [f["name"] for f in fp.registry.FACTOR_DEFS]
-    if args.factors:
-        factor_names = [x.strip() for x in args.factors.split(",") if x.strip()]
-
-    conn = sqlite3.connect(args.db, timeout=120)
-    conn.execute("PRAGMA journal_mode=WAL")
-    # 重建期间关闭同步：崩溃只会让新表不完整，旧表不受影响，重跑即可
-    conn.execute("PRAGMA synchronous=OFF")
-    conn.execute("PRAGMA cache_size=-200000")      # ~200MB 页缓存
-    conn.execute("PRAGMA temp_store=MEMORY")
-
-    symbols = fp.list_symbols(conn, start=args.start, end=args.end)
-    if args.symbols:
-        want = set(x.strip() for x in args.symbols.split(",") if x.strip())
-        symbols = [s for s in symbols if s in want]
-    if args.limit:
-        symbols = symbols[: args.limit]
-    if not symbols:
-        raise SystemExit("没有可处理的标的")
-
-    print("[1/5] 目标：%d 只 × %d 个因子，起始 %s" %
-          (len(symbols), len(factor_names), args.start), flush=True)
-
-    conn.execute("DROP TABLE IF EXISTS %s" % NEW_TABLE)
-    conn.execute(CREATE_NEW)
-    conn.commit()
-    print("[2/5] 已建临时表 %s（无索引，纯 append）" % NEW_TABLE, flush=True)
-
-    tasks = [(args.db, s, args.start, args.end, factor_names) for s in symbols]
-
-    from multiprocessing import Pool
-    pool = Pool(processes=min(args.workers, len(tasks)))
-    iterator = pool.imap_unordered(fp.build_symbol_rows, tasks, chunksize=4)
-
-    insert_sql = ("INSERT INTO %s(date, symbol, factor, value) VALUES(?,?,?,?)" % NEW_TABLE)
-    buf: list[tuple] = []
-    written = 0
-    no_data = 0
-    failed: list[dict[str, str]] = []
-    done = 0
-    t0 = time.time()
-    last_report = t0
-
+    # T13 穿库修复：独立 CLI 必须跟随 --db。没有这层绑定时，`--db <临时库>`
+    # 只换了主库，产物仍按模块常量写进生产 data/ —— 临时库的结论会覆盖真结论。
+    # bind 放在 try 之外：fail-closed 抛错时没有 token 可还，塞进 try 只会误导。
+    import io_bindings
+    tok = io_bindings.bind_for_db(args.db)
     try:
-        for symbol, rows, err in iterator:
-            done += 1
-            if err == "no_data":
-                no_data += 1
-            elif err:
-                failed.append({"symbol": symbol, "error": err})
-            elif rows:
-                buf.extend(rows)
-                if len(buf) >= args.commit_every:
-                    conn.executemany(insert_sql, buf)
-                    conn.commit()
-                    written += len(buf)
-                    buf = []
-            # 每 300 只或每 30 秒报一次，避免长时间无输出（块缓冲会让日志看着像卡死）
-            now = time.time()
-            if done % 300 == 0 or (now - last_report) > 30 or done == len(symbols):
-                if buf:
-                    conn.executemany(insert_sql, buf)
-                    conn.commit()
-                    written += len(buf)
-                    buf = []
-                elapsed = now - t0
-                rate = done / elapsed if elapsed else 0
-                eta = (len(symbols) - done) / rate / 60 if rate else 0
-                print("      %d/%d  写入 %s 行  无数据 %d  失败 %d  %.1f 只/秒  剩余 %.0f 分钟"
-                      % (done, len(symbols), format(written, ","), no_data, len(failed),
-                         rate, eta), flush=True)
-                last_report = now
-        if buf:
-            conn.executemany(insert_sql, buf)
-            conn.commit()
-            written += len(buf)
-    finally:
-        pool.close()
-        pool.join()
+        # 登记文件也必须跟随 db：它决定 factor_ts 下次是否全量重建。写进生产会让
+        # 「临时库重建」被误认为「生产面板被换过」，反过来又会漏掉真正的重建。
+        _info_path = io_bindings.resolve_out(args.db, REBUILD_INFO_PATH)
 
-    print("[3/5] 计算完成：写入 %s 行，失败 %d 只，耗时 %.1f 分钟"
-          % (format(written, ","), len(failed), (time.time() - t_all) / 60), flush=True)
+        t_all = time.time()
+        factor_names = [f["name"] for f in fp.registry.FACTOR_DEFS]
+        if args.factors:
+            factor_names = [x.strip() for x in args.factors.split(",") if x.strip()]
 
-    # ---- 建索引：一次排序，比逐行维护便宜得多 ----
-    t1 = time.time()
-    print("[4/5] 建索引（这一步会扫描全表，需要几分钟）…", flush=True)
-    conn.execute(UNIQUE_SQL)
-    conn.commit()
-    conn.execute(QUERY_SQL)
-    conn.commit()
-    print("      索引建好，耗时 %.1f 分钟" % ((time.time() - t1) / 60), flush=True)
+        conn = sqlite3.connect(args.db, timeout=120)
+        conn.execute("PRAGMA journal_mode=WAL")
+        # 重建期间关闭同步：崩溃只会让新表不完整，旧表不受影响，重跑即可
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA cache_size=-200000")      # ~200MB 页缓存
+        conn.execute("PRAGMA temp_store=MEMORY")
 
-    # ---- 替换前校验：行数、重复、完整性 ----
-    print("[5/5] 校验…", flush=True)
-    n_new = conn.execute("SELECT COUNT(*) FROM %s" % NEW_TABLE).fetchone()[0]
-    n_dup = conn.execute(
-        "SELECT COUNT(*) FROM (SELECT date,symbol,factor FROM %s "
-        "GROUP BY 1,2,3 HAVING COUNT(*)>1)" % NEW_TABLE).fetchone()[0]
-    ok = conn.execute("PRAGMA integrity_check").fetchone()[0]
-    days = conn.execute("SELECT COUNT(DISTINCT date) FROM %s" % NEW_TABLE).fetchone()[0]
-    syms = conn.execute("SELECT COUNT(DISTINCT symbol) FROM %s" % NEW_TABLE).fetchone()[0]
-    print("      新表 %s 行 / %d 只 / %d 天 / 重复 %d / integrity=%s"
-          % (format(n_new, ","), syms, days, n_dup, ok), flush=True)
+        symbols = fp.list_symbols(conn, start=args.start, end=args.end)
+        if args.symbols:
+            want = set(x.strip() for x in args.symbols.split(",") if x.strip())
+            symbols = [s for s in symbols if s in want]
+        if args.limit:
+            symbols = symbols[: args.limit]
+        if not symbols:
+            raise SystemExit("没有可处理的标的")
 
-    if args.no_swap:
-        print("已指定 --no-swap，保留 %s 不替换。" % NEW_TABLE)
+        print("[1/5] 目标：%d 只 × %d 个因子，起始 %s" %
+              (len(symbols), len(factor_names), args.start), flush=True)
+
+        conn.execute("DROP TABLE IF EXISTS %s" % NEW_TABLE)
+        conn.execute(CREATE_NEW)
+        conn.commit()
+        print("[2/5] 已建临时表 %s（无索引，纯 append）" % NEW_TABLE, flush=True)
+
+        tasks = [(args.db, s, args.start, args.end, factor_names) for s in symbols]
+
+        from multiprocessing import Pool
+        pool = Pool(processes=min(args.workers, len(tasks)))
+        iterator = pool.imap_unordered(fp.build_symbol_rows, tasks, chunksize=4)
+
+        insert_sql = ("INSERT INTO %s(date, symbol, factor, value) VALUES(?,?,?,?)" % NEW_TABLE)
+        buf: list[tuple] = []
+        written = 0
+        no_data = 0
+        failed: list[dict[str, str]] = []
+        done = 0
+        t0 = time.time()
+        last_report = t0
+
+        try:
+            for symbol, rows, err in iterator:
+                done += 1
+                if err == "no_data":
+                    no_data += 1
+                elif err:
+                    failed.append({"symbol": symbol, "error": err})
+                elif rows:
+                    buf.extend(rows)
+                    if len(buf) >= args.commit_every:
+                        conn.executemany(insert_sql, buf)
+                        conn.commit()
+                        written += len(buf)
+                        buf = []
+                # 每 300 只或每 30 秒报一次，避免长时间无输出（块缓冲会让日志看着像卡死）
+                now = time.time()
+                if done % 300 == 0 or (now - last_report) > 30 or done == len(symbols):
+                    if buf:
+                        conn.executemany(insert_sql, buf)
+                        conn.commit()
+                        written += len(buf)
+                        buf = []
+                    elapsed = now - t0
+                    rate = done / elapsed if elapsed else 0
+                    eta = (len(symbols) - done) / rate / 60 if rate else 0
+                    print("      %d/%d  写入 %s 行  无数据 %d  失败 %d  %.1f 只/秒  剩余 %.0f 分钟"
+                          % (done, len(symbols), format(written, ","), no_data, len(failed),
+                             rate, eta), flush=True)
+                    last_report = now
+            if buf:
+                conn.executemany(insert_sql, buf)
+                conn.commit()
+                written += len(buf)
+        finally:
+            pool.close()
+            pool.join()
+
+        print("[3/5] 计算完成：写入 %s 行，失败 %d 只，耗时 %.1f 分钟"
+              % (format(written, ","), len(failed), (time.time() - t_all) / 60), flush=True)
+
+        # ---- 建索引：一次排序，比逐行维护便宜得多 ----
+        t1 = time.time()
+        print("[4/5] 建索引（这一步会扫描全表，需要几分钟）…", flush=True)
+        conn.execute(UNIQUE_SQL)
+        conn.commit()
+        conn.execute(QUERY_SQL)
+        conn.commit()
+        print("      索引建好，耗时 %.1f 分钟" % ((time.time() - t1) / 60), flush=True)
+
+        # ---- 替换前校验：行数、重复、完整性 ----
+        print("[5/5] 校验…", flush=True)
+        n_new = conn.execute("SELECT COUNT(*) FROM %s" % NEW_TABLE).fetchone()[0]
+        n_dup = conn.execute(
+            "SELECT COUNT(*) FROM (SELECT date,symbol,factor FROM %s "
+            "GROUP BY 1,2,3 HAVING COUNT(*)>1)" % NEW_TABLE).fetchone()[0]
+        ok = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        days = conn.execute("SELECT COUNT(DISTINCT date) FROM %s" % NEW_TABLE).fetchone()[0]
+        syms = conn.execute("SELECT COUNT(DISTINCT symbol) FROM %s" % NEW_TABLE).fetchone()[0]
+        print("      新表 %s 行 / %d 只 / %d 天 / 重复 %d / integrity=%s"
+              % (format(n_new, ","), syms, days, n_dup, ok), flush=True)
+
+        if args.no_swap:
+            print("已指定 --no-swap，保留 %s 不替换。" % NEW_TABLE)
+            conn.close()
+            return 0
+
+        if n_new == 0 or n_dup > 0 or ok != "ok":
+            print("！！ 校验未通过，放弃替换（旧表保持不动）")
+            conn.close()
+            return 1
+
+        print("      替换旧表…", flush=True)
+        if args.keep_old:
+            conn.execute("DROP TABLE IF EXISTS %s_old" % OLD_TABLE)
+            conn.execute("ALTER TABLE %s RENAME TO %s_old" % (OLD_TABLE, OLD_TABLE))
+        else:
+            conn.execute("DROP TABLE %s" % OLD_TABLE)
+        conn.execute("ALTER TABLE %s RENAME TO %s" % (NEW_TABLE, OLD_TABLE))
+        # 索引名跟着表改名不变，但旧表若存在会占用同名索引，这里重建一次保证可用
+        conn.execute("DROP INDEX IF EXISTS idx_factor_date")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_factor_date ON %s(factor, date)" % OLD_TABLE)
+        conn.commit()
+
+        # 替换成功之后才登记：`factor_ts` 失效矩阵第 2 条据此判断「面板被换过」
+        info = write_rebuild_info(rows=int(n_new), dates=int(days), symbols=int(syms),
+                                  start=args.start, db=args.db, path=_info_path)
+        print("      已登记 %s：rebuildId=%s（factor_ts 下次 ensure() 会据此全量重建）"
+              % (os.path.basename(REBUILD_INFO_PATH), info["rebuildId"]), flush=True)
+
+        print("完成：%s 已替换，总耗时 %.1f 分钟" % (OLD_TABLE, (time.time() - t_all) / 60))
+        if failed:
+            print("失败 %d 只（前 5 个）：%s" % (len(failed), failed[:5]))
         conn.close()
         return 0
-
-    if n_new == 0 or n_dup > 0 or ok != "ok":
-        print("！！ 校验未通过，放弃替换（旧表保持不动）")
-        conn.close()
-        return 1
-
-    print("      替换旧表…", flush=True)
-    if args.keep_old:
-        conn.execute("DROP TABLE IF EXISTS %s_old" % OLD_TABLE)
-        conn.execute("ALTER TABLE %s RENAME TO %s_old" % (OLD_TABLE, OLD_TABLE))
-    else:
-        conn.execute("DROP TABLE %s" % OLD_TABLE)
-    conn.execute("ALTER TABLE %s RENAME TO %s" % (NEW_TABLE, OLD_TABLE))
-    # 索引名跟着表改名不变，但旧表若存在会占用同名索引，这里重建一次保证可用
-    conn.execute("DROP INDEX IF EXISTS idx_factor_date")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_factor_date ON %s(factor, date)" % OLD_TABLE)
-    conn.commit()
-
-    # 替换成功之后才登记：`factor_ts` 失效矩阵第 2 条据此判断「面板被换过」
-    info = write_rebuild_info(rows=int(n_new), dates=int(days), symbols=int(syms),
-                              start=args.start, db=args.db)
-    print("      已登记 %s：rebuildId=%s（factor_ts 下次 ensure() 会据此全量重建）"
-          % (os.path.basename(REBUILD_INFO_PATH), info["rebuildId"]), flush=True)
-
-    print("完成：%s 已替换，总耗时 %.1f 分钟" % (OLD_TABLE, (time.time() - t_all) / 60))
-    if failed:
-        print("失败 %d 只（前 5 个）：%s" % (len(failed), failed[:5]))
-    conn.close()
-    return 0
+    finally:
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

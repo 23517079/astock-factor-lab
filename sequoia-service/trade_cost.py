@@ -320,6 +320,136 @@ def net_forward(fwd: pd.DataFrame, factor: pd.Series) -> pd.DataFrame:
 
 
 # ────────────────────────────────────────────────────────────
+# T10b：分层冲击成本（按流动性五分位施加不同滑点倍率）
+# ────────────────────────────────────────────────────────────
+# 倍率按「流动性从差到好」排列：最差档 3×、最好档 0.5×。
+# 3/1.5/1/0.7/0.5 是**主观压力参数**，不是监管费率；必须连同 nLiquidityCapped
+# 一起写进产物，让读报告的人知道这一档假设 contributing 了多少。
+LIQUIDITY_MULTIPLIERS: tuple = (3.0, 1.5, 1.0, 0.7, 0.5)
+LIQUIDITY_TIERS = len(LIQUIDITY_MULTIPLIERS)
+# 污染防护：成交额/成交量超过这个量级通常是复权或单位错乱，不能让它享受
+# 最低冲击成本；一律按最差档（3×）处理并计数。
+LIQUIDITY_TURNOVER_CAP = 5.0e10
+LIQUIDITY_VOLUME_CAP = 5.0e9
+
+
+def _adjust_factor_parts(dates: Sequence[str], horizon: int,
+                         profile: str = "a_share",
+                         multiplier: float = 1.0) -> tuple:
+    """把 `adjust_factor` 拆成「非滑点部分」与「单边滑点率」。
+
+    `adjust_factor = base * (1-slip)/(1+slip)`；分层版只把 `slip` 按个股
+    倍率替换，其余费率完全共用，避免两套口径的印花税/过户费分叉。
+
+    Returns:
+        `(base: pd.Series, slip: pd.Series)`，index 与 `dates` 一致。
+    """
+    h = int(horizon)
+    if h < 1:
+        raise ValueError("horizon 必须 >= 1，收到 %r" % (horizon,))
+    _profile(profile)
+    _valid_multiplier(multiplier)
+    days = [str(d)[:10] for d in dates]
+    n = len(days)
+    base = np.full(n, np.nan, dtype="float64")
+    slip = np.full(n, np.nan, dtype="float64")
+    for i in range(max(0, n - h)):
+        r = rate_at(profile, days[i + h], multiplier)   # 档位按卖出日选
+        buy_fee = r["commission"] + r["transferBuy"]
+        sell_fee = r["commission"] + r["stampSell"] + r["transferSell"]
+        base[i] = (1.0 - sell_fee) / (1.0 + buy_fee)
+        slip[i] = float(r["slippage"])
+    ix = pd.Index(days)
+    return (pd.Series(base, index=ix, name="base", dtype="float64"),
+            pd.Series(slip, index=ix, name="slip", dtype="float64"))
+
+
+def liquidity_tiers(close_wide: pd.DataFrame, volume_wide: Optional[pd.DataFrame],
+                    dates: Sequence[str], symbols: Sequence[str]) -> Dict[str, Any]:
+    """按**买入日（d+1）**的成交额做横截面五分位，产出每格 tier。
+
+    为什么用 d+1：冲击成本发生在买入那一下，用评分日 d 的成交额等于偷看
+    第二天才已知的流动性；`shift(-1)` 与成交假设 `entry=s1_open` 同日对齐。
+    成交额用 `close × volume` 近似（无 amount 宽表时的保守替代）。
+
+    无成交额观测的格子记 **tier 0（最差档）**，不是最好档 —— 拿不到流动性
+    数据时假装流动性极好，是这一层最容易犯的"静默放行"。
+
+    Returns:
+        `{"tiers": DataFrame(index=dates, columns=symbols, int8 0..4),
+          "nLiquidityCapped": int, "nUnrated": int, "note": str}`
+    """
+    ix = pd.Index([str(d) for d in dates])
+    cols = pd.Index([str(s) for s in symbols])
+    if volume_wide is None or volume_wide.empty:
+        tiers = pd.DataFrame(0, index=ix, columns=cols, dtype="int8")
+        return {"tiers": tiers, "nLiquidityCapped": 0,
+                "nUnrated": int(tiers.size),
+                "note": "成交量宽表不可用：全部按最差档 3×，不假装覆盖过"}
+
+    cl = close_wide.reindex(index=ix, columns=cols)
+    vol = volume_wide.reindex(index=ix, columns=cols)
+    # 买入日 d+1 的成交额 / 成交量（与 entry=s1_open 对齐）
+    turn = (cl.shift(-1) * vol.shift(-1)).astype("float64")
+    vol_buy = vol.shift(-1).astype("float64")
+    rated = turn.notna() & np.isfinite(turn) & (turn > 0)
+
+    # rank(method="first") 先打散并列，qcut 才有确定五档；并列票分到相邻档
+    # 的边界抖动 <1 档，不影响「差档成本高、好档成本低」的单调性。
+    pct = turn.where(rated).rank(axis=1, method="first", pct=True)
+    with np.errstate(invalid="ignore"):
+        computed = np.floor(pct.to_numpy() * LIQUIDITY_TIERS)
+    computed = np.clip(np.nan_to_num(computed, nan=0.0), 0, LIQUIDITY_TIERS - 1)
+    tiers = pd.DataFrame(computed.astype("int8"), index=ix, columns=cols)
+
+    # 污染样本压到最差档：超过阈值的量级不合常理，不能给低冲击倍率
+    capped = (turn > LIQUIDITY_TURNOVER_CAP) | (vol_buy > LIQUIDITY_VOLUME_CAP)
+    capped = capped.fillna(False)
+    n_capped = int(capped.to_numpy().sum())
+    tiers = tiers.mask(capped, 0)
+    # 无观测也走最差档（初始化已按最差档，这里只把 rated=False 显式钉住）
+    tiers = tiers.mask(~rated, 0)
+    return {
+        "tiers": tiers.astype("int8"),
+        "nLiquidityCapped": n_capped,
+        "nUnrated": int((~rated).to_numpy().sum()),
+        "note": ("成交额按 close[d+1]×volume[d+1] 近似；五分位倍率 %s；"
+                 "成交额>%.1e 或成交量>%.1e 的污染样本按最差档"
+                 % (list(LIQUIDITY_MULTIPLIERS), LIQUIDITY_TURNOVER_CAP,
+                    LIQUIDITY_VOLUME_CAP)),
+    }
+
+
+def tiered_cost_factor(dates: Sequence[str], horizon: int,
+                       tier: pd.DataFrame, profile: str = "a_share",
+                       multiplier: float = 1.0) -> pd.DataFrame:
+    """逐 (date, symbol) 的成本因子：只把滑点按 tier 倍率替换。
+
+        k[i,s] = base[i] * (1 - slip[i]*m_tier) / (1 + slip[i]*m_tier)
+
+    tier=2（中位档，倍率 1.0）时逐位等于 `adjust_factor()` —— 这条不变量
+    由测试守住，防止分层口径把统一费率的印花税/过户费悄悄改掉。
+    """
+    h = int(horizon)
+    base, slip = _adjust_factor_parts(dates, h, profile, multiplier)
+    t_df = tier.reindex(index=base.index)
+    t = t_df.fillna(0).to_numpy()   # 缺失 tier 落最差档（3×），不静默当低冲击
+    # 向量化查表：生产 1420 天 × 3000 只 ≈ 4M 格，逐元素 Python 循环会拖慢整轮。
+    idx_t = np.clip(t.astype("int64"), 0, LIQUIDITY_TIERS - 1)
+    m = np.asarray(LIQUIDITY_MULTIPLIERS, dtype="float64")[idx_t]
+    b = base.to_numpy()[:, None]
+    s = slip.to_numpy()[:, None]
+    values = b * (1.0 - s * m) / (1.0 + s * m)
+    return pd.DataFrame(values, index=base.index, columns=t_df.columns, dtype="float64")
+
+
+def net_forward_wide(fwd: pd.DataFrame, factor_wide: pd.DataFrame) -> pd.DataFrame:
+    """逐格净收益 `(1+fwd[i,s]) * k[i,s] - 1`（分层成本用）。"""
+    k = factor_wide.reindex(index=fwd.index, columns=fwd.columns).astype("float64")
+    return (1.0 + fwd) * k - 1.0
+
+
+# ────────────────────────────────────────────────────────────
 # 结算探针
 # ────────────────────────────────────────────────────────────
 def settle_check(close_wide: pd.DataFrame, open_wide: pd.DataFrame,
@@ -441,7 +571,8 @@ def paper_trade(scores: pd.DataFrame, valid: pd.DataFrame,
                 capital: float = 1_000_000.0,
                 profile: str = "a_share",
                 multiplier: float = 1.0,
-                volume_wide: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+                volume_wide: Optional[pd.DataFrame] = None,
+                cost_factor_wide: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
     """逐日 Top N 等权，按净收益记一笔纸面交易。
 
     为什么重叠持仓要用 NW t：相邻交易日的 h 日标签有 h-1 天重合，日收益序列
@@ -459,8 +590,8 @@ def paper_trade(scores: pd.DataFrame, valid: pd.DataFrame,
         capital: 每个买入日投入的总名义额（仅用于最低佣金判定）。
 
     Returns:
-        `{daily, nTrades, nBuyDates, nDays, tNw, meanNet, annualNet, gate,
-          symbolsByDate}`
+        `{daily, dailySellDate, nTrades, nBuyDates, nDays, tNw, meanNet, annualNet,
+          gate, symbolsByDate}`
     """
     n_top = int(top_n)
     h = int(horizon)
@@ -470,11 +601,25 @@ def paper_trade(scores: pd.DataFrame, valid: pd.DataFrame,
     if k <= 0:
         raise ValueError("capital/top_n 必须为正")
 
-    fwd_net = net_forward(fwd_gross, cost_factor)
+    # T10b：分层冲击口径传 cost_factor_wide（逐格 k）；统一费率仍走 k[d]。
+    # 两者只差「滑点倍率是否随个股流动性变化」，最低佣金/印花税/过户费共用一套。
+    if cost_factor_wide is not None and not cost_factor_wide.empty:
+        fwd_net = net_forward_wide(fwd_gross, cost_factor_wide)
+    else:
+        fwd_net = net_forward(fwd_gross, cost_factor)
     shortfall = min_commission_shortfall(k, profile, multiplier) * 2.0  # 买+卖各一次
     shortfall_ret = shortfall / k
 
     dates = [d for d in scores.index if d in fwd_net.index]
+    # ── 买入日 → 卖出日（§2.3 契约要求 `equityCurveDates[k]` 是**卖出日**）──
+    # 卖出日 = **价格轴**上「买入日位置 + h」的那一天：`fwd = close[d+h]/open[d+1]-1`
+    # 的平仓日就是 d+h。价格轴必须用 `fwd_gross.index`（由 `load_forward_returns`
+    # 从 `stock_daily` 的完整交易日轴拍出来），**不能**用 `scores.index` ——
+    # 后者只含有已打分日，比价格轴稀；在它上面做 +h 会越往后偏得越远，
+    # 而 `dates` 需要能被 `stock_daily` 逐日核对成交易日。
+    # 这张映射是纯派生量：不改变任何既有数值，也不进 JSON（`_json_costed` 会剥）。
+    axis = [str(x) for x in fwd_gross.index]
+    axis_pos = {d: i for i, d in enumerate(axis)}
     # 结算探针只「数」不可买的票；真正下单向纸面交易也必须剔除同一批票，
     # 否则会出现「settlement 报 nUnbuyable>0，交易却照买」的自相矛盾。
     vol_entry: Optional[pd.DataFrame] = None
@@ -482,6 +627,7 @@ def paper_trade(scores: pd.DataFrame, valid: pd.DataFrame,
         vol_entry = volume_wide.reindex(index=scores.index,
                                         columns=scores.columns).shift(-1)
     daily: Dict[str, float] = {}
+    daily_sell_date: Dict[str, str] = {}
     symbols_by_date: Dict[str, List[str]] = {}
     n_trades = 0
     n_unbuyable_excluded = 0
@@ -504,9 +650,17 @@ def paper_trade(scores: pd.DataFrame, valid: pd.DataFrame,
         rets = [float(r) for r in rets if np.isfinite(r)]
         if not rets:
             continue
+        # 卖出日算得出来才记这一行：**拿不到就跳过**，绝不用买入日顶替
+        # （顶替会让下游无法分辨「这是买入日还是卖出日」，§2.3 契约就废了）。
+        # 实际上走到这里时 `rets` 全有限 ⇒ `fwd` 非 NaN ⇒ `close[i+h]` 存在，
+        # 所以这条守卫在当前数据下是 no-op；它防的是将来有人改 `fwd` 口径。
+        i = axis_pos.get(str(d))
+        if i is None or i + h >= len(axis):
+            continue
         # 最低佣金差额：每只票的净收益各扣一次，等权平均 = 总差额 / capital
         value = float(np.mean(rets)) - shortfall_ret
         daily[str(d)] = value
+        daily_sell_date[str(d)] = axis[i + h]
         symbols_by_date[str(d)] = chosen
         n_trades += len(rets)
 
@@ -532,6 +686,9 @@ def paper_trade(scores: pd.DataFrame, valid: pd.DataFrame,
 
     return {
         "daily": series,
+        # `{买入日: 卖出日}`（§2.3 契约 §"dates[k] = 第 k 期卖出日" 的唯一数据源）。
+        # 长度恒等于 `daily`：两处同一次 `continue` 决定，不会一边有一边没有。
+        "dailySellDate": daily_sell_date,
         "nTrades": n_trades,
         "nBuyDates": n_buy_dates,
         "nDays": n_days,

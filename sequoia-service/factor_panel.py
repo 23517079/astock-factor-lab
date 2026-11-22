@@ -56,8 +56,15 @@ BATCH_SIZE = 5000
 # ────────────────────────────────────────────────────────────
 # 数据库
 # ────────────────────────────────────────────────────────────
-def connect(db_path: str = DB) -> sqlite3.Connection:
-    """打开连接并建表建索引（幂等）。WAL 让「边写边读」不被锁住。"""
+def connect(db_path=None) -> sqlite3.Connection:
+    """打开连接并建表建索引（幂等）。WAL 让「边写边读」不被锁住。
+
+    P2 修复：`db_path` 默认改为 None 并**显式报错**，不再默认回落生产 DB。
+    静默用生产库是最坏的失败模式——隔离探针只要漏传一个参数就会写穿生产。
+    """
+    if not db_path:
+        raise ValueError(
+            "connect 需要显式 db_path：拒绝在未指定目标库时回落到生产 DB")
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=60)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -197,7 +204,7 @@ def _existing_pairs(conn: sqlite3.Connection, symbol: str, start: str | None,
 # ────────────────────────────────────────────────────────────
 # 面板构建
 # ────────────────────────────────────────────────────────────
-def build_panel(db_path: str = DB,
+def build_panel(db_path: str | None = None,
                 symbols: Iterable[str] | None = None,
                 start: str | None = None,
                 end: str | None = None,
@@ -209,7 +216,9 @@ def build_panel(db_path: str = DB,
     """构建/补齐因子面板。
 
     Args:
-        db_path: SQLite 路径。
+        db_path: SQLite 路径。**必须显式传**（P2 修复，与 `connect` /
+            `export_factor_api.panel_stats` 同口径）：默认值不再回落生产库 ——
+            静默用生产库是最坏的失败模式，隔离探针漏传一个参数就会写穿生产。
         symbols: 指定股票；None 表示全市场（再受 limit 约束）。
         start: 面板起始日期（含）；None 表示不限。
         end: 面板结束日期（含）；None 表示不限。
@@ -222,7 +231,12 @@ def build_panel(db_path: str = DB,
     Returns:
         统计字典（symbols_total/symbols_done/symbols_skipped/rows_inserted/
         rows_skipped/errors/elapsed_sec）。
+
+    Raises:
+        ValueError: `db_path` 为空 —— 拒绝在未指定目标库时回落到生产 DB。
     """
+    if db_path is None:
+        raise ValueError("build_panel 必须显式传 db_path，禁止默认回落生产库")
     factor_names = list(factors) if factors else registry.all_names()
     for name in factor_names:
         registry.get(name)                    # 未登记直接 KeyError

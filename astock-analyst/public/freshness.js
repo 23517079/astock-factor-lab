@@ -236,10 +236,27 @@
     var eg = (f && f.evidenceGate) || null;
     if (eg && typeof eg === 'object') {
       var failed = (eg.failed || []).map(function (x) { return String(x); });
+      /* T10c：主判定成本模型要写在这行里。basis 缺失时不声称用了分层 ——
+         旧后端没这个字段，宁可不说，也不能替它下结论。 */
+      var basis = txt(eg.basis);
+      var basisLine = '';
+      if (basis === 'tiered-impact') {
+        basisLine = '主判定成本模型：分层冲击成本（五分位 3/1.5/1/0.7/0.5，' +
+          '异常成交额/成交量按最差档）；统一费率仅并列展示';
+      } else if (basis) {
+        basisLine = '主判定成本模型：' + basis;
+      }
+      var uv = eg.uniformVerdicts || null;
+      var uniformLine = (uv && txt(uv.costed))
+        ? '；统一费率并列：扣费后 ' + txt(uv.costed) +
+          ' / 翻倍 ' + (txt(uv.sensitivity) || '未计算')
+        : '';
       body.push('<div class="fk-fdtl-row' +
         (eg.passed === false ? ' fk-fdtl-warn' : '') + '">证据门槛：' +
         esc(txt(eg.level) || '未计算') +
         (failed.length ? '（' + esc(failed.join('、')) + '）' : '') +
+        (basisLine ? ' —— ' + esc(basisLine) : '') +
+        esc(uniformLine) +
         (txt(eg.note) ? ' —— ' + esc(eg.note) : '') + '</div>');
     }
     return '<div class="fk-fdtl-body">' + body.join('') + '</div>';

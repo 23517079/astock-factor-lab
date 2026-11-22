@@ -197,103 +197,116 @@ def main() -> int:
     ap.add_argument("--sample", type=int, default=12)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    # T13 穿库修复：独立 CLI 必须跟随 --db。没有这层绑定时，`--db <临时库>`
+    # 只换了主库，产物仍按模块常量写进生产 data/ —— 临时库的结论会覆盖真结论。
+    # bind 放在 try 之外：fail-closed 抛错时没有 token 可还，塞进 try 只会误导。
+    # 体检报告本身不致命，但它读的 panel_cache 也必须跟随 db。
+    import io_bindings
+    _default_out = "data/panel_check.json"
+    tok = io_bindings.bind_for_db(args.db)
+    try:
+        if not args.out:
+            args.out = io_bindings.resolve_out(args.db, _default_out)
+        # --out 默认空串（= 用内置 data/panel_check.json），bind 前抓一份原值
 
-    t0 = time.time()
-    conn = sqlite3.connect(args.db)
-    print("=" * 74)
-    print("因子面板完整性体检")
-    print("=" * 74)
+        t0 = time.time()
+        conn = sqlite3.connect(args.db)
+        print("=" * 74)
+        print("因子面板完整性体检")
+        print("=" * 74)
 
-    st = structure(conn)
-    print("\n[1/5] 结构")
-    print(f"  面板       {st['panel_rows']:,} 行 / {st['panel_symbols']} 只 / {st['panel_factors']} 个因子")
-    print(f"  日期范围   {st['date_min']} ~ {st['date_max']}")
-    print(f"  重复主键   {st['dup_pk']}")
-    print(f"  越界日期   {st['out_of_range']}")
-    print(f"  孤立标的   {st['orphan_symbols']}")
-    print(f"  空值行     {st['nan_rows']}")
-    print(f"  异常大值   {st['inf_rows']}")
+        st = structure(conn)
+        print("\n[1/5] 结构")
+        print(f"  面板       {st['panel_rows']:,} 行 / {st['panel_symbols']} 只 / {st['panel_factors']} 个因子")
+        print(f"  日期范围   {st['date_min']} ~ {st['date_max']}")
+        print(f"  重复主键   {st['dup_pk']}")
+        print(f"  越界日期   {st['out_of_range']}")
+        print(f"  孤立标的   {st['orphan_symbols']}")
+        print(f"  空值行     {st['nan_rows']}")
+        print(f"  异常大值   {st['inf_rows']}")
 
-    cov = coverage(conn)
-    print("\n[2/5] 覆盖")
-    print(f"  行情库 {cov['universe']} 只 -> 面板 {cov['covered']} 只 "
-          f"（缺 {cov['missing_count']}）")
-    print(f"  {'因子':<18}{'标的':>6}{'行数':>12}{'首个有效日':>13}{'预热':>6}")
-    for r in cov["per_factor"]:
-        print(f"  {r['factor']:<18}{r['symbols']:>6}{r['rows']:>12,}"
-              f"{r['first_date']:>13}{r['min_bars']:>6}")
-    if cov["missing_count"]:
-        print(f"  缺少标的（前 10）：{[d['symbol'] + '(' + str(d['bars']) + '根)' for d in cov['missing_sample'][:10]]}")
+        cov = coverage(conn)
+        print("\n[2/5] 覆盖")
+        print(f"  行情库 {cov['universe']} 只 -> 面板 {cov['covered']} 只 "
+              f"（缺 {cov['missing_count']}）")
+        print(f"  {'因子':<18}{'标的':>6}{'行数':>12}{'首个有效日':>13}{'预热':>6}")
+        for r in cov["per_factor"]:
+            print(f"  {r['factor']:<18}{r['symbols']:>6}{r['rows']:>12,}"
+                  f"{r['first_date']:>13}{r['min_bars']:>6}")
+        if cov["missing_count"]:
+            print(f"  缺少标的（前 10）：{[d['symbol'] + '(' + str(d['bars']) + '根)' for d in cov['missing_sample'][:10]]}")
 
-    print(f"\n[3/5] 数值正确性（抽 {args.sample} 只重算比对）")
-    vf = verify_values(conn, args.sample)
-    print(f"  比对样本 {vf['sampled']} 只 / {vf['cells_compared']:,} 个格子")
-    print(f"  不一致   {vf['mismatch_cells']}")
-    for d in vf["details"][:6]:
-        print(f"    {d['symbol']}  格子 {d['cells']:>7,}  不一致 {d['mismatch']}  "
-              f"最大绝对差 {d['max_abs_diff']}")
+        print(f"\n[3/5] 数值正确性（抽 {args.sample} 只重算比对）")
+        vf = verify_values(conn, args.sample)
+        print(f"  比对样本 {vf['sampled']} 只 / {vf['cells_compared']:,} 个格子")
+        print(f"  不一致   {vf['mismatch_cells']}")
+        for d in vf["details"][:6]:
+            print(f"    {d['symbol']}  格子 {d['cells']:>7,}  不一致 {d['mismatch']}  "
+                  f"最大绝对差 {d['max_abs_diff']}")
 
-    print("\n[4/5] 缓存一致性（panel_cache，纯磁盘检查）")
-    cl = cache_layer(conn)
-    cvc = cl.get("coverage") or {}
-    ax = cvc.get("axis") or {}
-    print(f"  结构签名   {cl.get('sig')}")
-    print(f"  上次建cache {cl.get('sigSaved')}  →  {'一致' if cl.get('sigOk') else '不一致（需重建）'}")
-    print(f"  缓存轴     {ax.get('dates') or 0} 天 × {ax.get('symbols') or 0} 只"
-          f"（{ax.get('first')} ~ {ax.get('last')}）")
-    stc = cl.get("structure") or {}
-    print(f"  因子集合   库里 {stc.get('dbChecked')} 个 / registry {stc.get('registry')} 个"
-          f"  → {'一致' if stc.get('ok') else '不一致'}")
-    if not stc.get("ok"):
-        print(f"    库有 registry 无：{(stc.get('dbOnly') or [])[:6]}")
-        print(f"    registry 有库无：{(stc.get('registryOnly') or [])[:6]}")
-    print(f"  因子齐备   {len(cvc.get('present') or [])}/{len(cvc.get('required') or [])}"
-          f"  缺 {(cvc.get('missing') or [])[:8] or '无'}")
-    if cvc.get("badShape"):
-        print(f"  形状不符   {(cvc.get('badShape') or [])[:8]}")
-    if cvc.get("orphans"):
-        print(f"  孤儿 npy   {cvc['orphans']}（磁盘有但 meta 未登记，不可用）")
-    if (cvc.get("stage") or {}).get("pending"):
-        print(f"  staging    {(cvc['stage'].get('factors') or [])[:8]}"
-              f"（上次中断残留，未被提交）")
+        print("\n[4/5] 缓存一致性（panel_cache，纯磁盘检查）")
+        cl = cache_layer(conn)
+        cvc = cl.get("coverage") or {}
+        ax = cvc.get("axis") or {}
+        print(f"  结构签名   {cl.get('sig')}")
+        print(f"  上次建cache {cl.get('sigSaved')}  →  {'一致' if cl.get('sigOk') else '不一致（需重建）'}")
+        print(f"  缓存轴     {ax.get('dates') or 0} 天 × {ax.get('symbols') or 0} 只"
+              f"（{ax.get('first')} ~ {ax.get('last')}）")
+        stc = cl.get("structure") or {}
+        print(f"  因子集合   库里 {stc.get('dbChecked')} 个 / registry {stc.get('registry')} 个"
+              f"  → {'一致' if stc.get('ok') else '不一致'}")
+        if not stc.get("ok"):
+            print(f"    库有 registry 无：{(stc.get('dbOnly') or [])[:6]}")
+            print(f"    registry 有库无：{(stc.get('registryOnly') or [])[:6]}")
+        print(f"  因子齐备   {len(cvc.get('present') or [])}/{len(cvc.get('required') or [])}"
+              f"  缺 {(cvc.get('missing') or [])[:8] or '无'}")
+        if cvc.get("badShape"):
+            print(f"  形状不符   {(cvc.get('badShape') or [])[:8]}")
+        if cvc.get("orphans"):
+            print(f"  孤儿 npy   {cvc['orphans']}（磁盘有但 meta 未登记，不可用）")
+        if (cvc.get("stage") or {}).get("pending"):
+            print(f"  staging    {(cvc['stage'].get('factors') or [])[:8]}"
+                  f"（上次中断残留，未被提交）")
 
-    print("\n[5/5] 判定")
-    problems = []
-    if st["dup_pk"]:
-        problems.append(f"存在 {st['dup_pk']} 组重复主键")
-    if st["out_of_range"]:
-        problems.append(f"存在 {st['out_of_range']} 行日期越界")
-    if st["orphan_symbols"]:
-        problems.append(f"存在 {st['orphan_symbols']} 只孤立标的")
-    if st["nan_rows"]:
-        problems.append(f"存在 {st['nan_rows']} 行空值（应跳过不写）")
-    if vf["mismatch_cells"]:
-        problems.append(f"落库值与重算不一致 {vf['mismatch_cells']} 格")
-    if cov["missing_count"]:
-        problems.append(f"{cov['missing_count']} 只标的未进面板")
-    if not cl.get("sigOk"):
-        problems.append("缓存结构签名已变，需重建缓存")
-    if not (cl.get("structure") or {}).get("ok"):
-        problems.append("库里因子集合与 registry 不一致（库有registry无 %s / registry有库无 %s）"
-                        % ((cl["structure"] or {}).get("dbOnly"),
-                           (cl["structure"] or {}).get("registryOnly")))
-    if (cvc.get("missing") or []):
-        problems.append(f"缓存缺 {len(cvc['missing'])} 个因子：{(cvc['missing'] or [])[:6]}")
-    if problems:
-        print("  FAIL")
-        for p in problems:
-            print("   -", p)
-    else:
-        print("  PASS：结构、覆盖、数值、缓存四层检查全部通过")
+        print("\n[5/5] 判定")
+        problems = []
+        if st["dup_pk"]:
+            problems.append(f"存在 {st['dup_pk']} 组重复主键")
+        if st["out_of_range"]:
+            problems.append(f"存在 {st['out_of_range']} 行日期越界")
+        if st["orphan_symbols"]:
+            problems.append(f"存在 {st['orphan_symbols']} 只孤立标的")
+        if st["nan_rows"]:
+            problems.append(f"存在 {st['nan_rows']} 行空值（应跳过不写）")
+        if vf["mismatch_cells"]:
+            problems.append(f"落库值与重算不一致 {vf['mismatch_cells']} 格")
+        if cov["missing_count"]:
+            problems.append(f"{cov['missing_count']} 只标的未进面板")
+        if not cl.get("sigOk"):
+            problems.append("缓存结构签名已变，需重建缓存")
+        if not (cl.get("structure") or {}).get("ok"):
+            problems.append("库里因子集合与 registry 不一致（库有registry无 %s / registry有库无 %s）"
+                            % ((cl["structure"] or {}).get("dbOnly"),
+                               (cl["structure"] or {}).get("registryOnly")))
+        if (cvc.get("missing") or []):
+            problems.append(f"缓存缺 {len(cvc['missing'])} 个因子：{(cvc['missing'] or [])[:6]}")
+        if problems:
+            print("  FAIL")
+            for p in problems:
+                print("   -", p)
+        else:
+            print("  PASS：结构、覆盖、数值、缓存四层检查全部通过")
 
-    payload = {"structure": st, "coverage": cov, "verify": vf, "cache": cl,
-               "problems": problems, "elapsed_sec": round(time.time() - t0, 1)}
-    out = args.out or "data/panel_check.json"
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    print(f"\n耗时 {payload['elapsed_sec']}s -> {out}")
-    conn.close()
-    return 0 if not problems else 3
+        payload = {"structure": st, "coverage": cov, "verify": vf, "cache": cl,
+                   "problems": problems, "elapsed_sec": round(time.time() - t0, 1)}
+        out = args.out or "data/panel_check.json"
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        print(f"\n耗时 {payload['elapsed_sec']}s -> {out}")
+        conn.close()
+        return 0 if not problems else 3
+    finally:
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

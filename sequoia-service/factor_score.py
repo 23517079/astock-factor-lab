@@ -111,6 +111,31 @@ VERDICT_SIGN: Dict[str, int] = {"值得复核": 1, "方向需翻转": -1}
 MODE_WF = "walkforward"
 MODE_LEGACY = "legacy"
 
+# T10a：逐期合成权重口径。
+#   "t_half" —— w_i ∝ max(0, tNw_i × verdict_sign_i) ** 0.5（默认）
+#   "equal"  —— 旧等权，留在开关里供 A/B 与回归对照
+# ⚠ 不变量：这里的 tNw **只来自当期 `icCutoff` 之前的 IC 序列**
+#   （`rolling_eval.evaluate_period` → `judge_factor` → `TS.slice_until`）。
+#   绝不能用 `factor_eval.json` 里的全样本 t/IC，也不能用 `evald`/`tmap`/`cands`
+#   —— 那些量含期末信息，拿来做权重等于把前视从「选因子/定方向」搬到「定权重」。
+WF_WEIGHT_MODE = "t_half"
+WF_WEIGHT_EQUAL = "equal"
+
+# ── 价格口径修复的 known limitations（§8.2.4 / §8.9 第 10 项）──
+# 两条不判废、不掩盖，必须显式进产物顶层 notCovered。逐字采用文档文案，
+# 标明量级与「只影响除息日 / 参考系已证伪」。拿不到时必须明写（沿用 settlement 纪律）。
+PRICE_CALIBER_NOT_COVERED: List[str] = [
+    "除息日口径差异：baostock hfq 在除息日采用官方 backAdjustFactor"
+    "（现金分红/送配会计口径）；40 只对账中除息日 67/185 与自建因子差异 >1e-6、"
+    "个别票达 1.43pp 量级，仅发生在除息日当日，非除息日 0/58784 一致。"
+    "差异源于分红口径（如 300750 隐含现金 5.01 vs dividend 表 2.011），"
+    "非数据源失真；不影响横截面排序的绝大多数日期。",
+    "送转票参考系问题：含送转史的除息日自建因子与 baostock 曾有超差（12/12）；"
+    "判据 1 已证 baostock 使用官方因子，自建公式改用标准除权式 (P−cash)/(1+s) 后"
+    "台阶级误差从 2.4% 降至 0.077%，原超差来自自建参考系公式错误，"
+    "非 baostock 数据问题。",
+]
+
 
 class EvidenceGateError(RuntimeError):
     """证据门槛未过且 `enforce_gate=True` —— 必须在写盘前拦住。
@@ -461,6 +486,11 @@ def period_signals(dates: Sequence[str], params: Dict[str, Any],
         per = RE.evaluate_period(dates, int(t_idx), params)
         signs: Dict[str, int] = {}
         verdicts: Dict[str, str] = {}
+        # T10a：逐期 tNw，**只从当期 evaluate_period 的 rows 里取**。
+        # rows 是 `judge_factor(name, cut, ...)` 的产物，cut = ic_cutoff(t)，
+        # 所以每个 tNw 天然只看了 <= cut 的 IC 序列 —— 权重路径上不许出现
+        # factor_eval.json 的全样本 t/IC（见 WF_WEIGHT_MODE 下方不变量）。
+        tstats: Dict[str, float] = {}
         unknown: List[Tuple[str, str]] = []
         for row in (per.get("factors") or []):
             if not row.get("selected"):
@@ -470,8 +500,21 @@ def period_signals(dates: Sequence[str], params: Dict[str, Any],
             if sign is None:
                 unknown.append((str(row.get("factor")), tag))
                 continue
-            signs[str(row["factor"])] = int(sign)
-            verdicts[str(row["factor"])] = tag
+            name = str(row["factor"])
+            signs[name] = int(sign)
+            verdicts[name] = tag
+            # 入选档位必然有 tNw（verdict_of 就是按它判的）；缺失/非有限值
+            # 直接炸，不许静默按 0/1 兜底 —— 那等于悄悄退回等权。
+            raw_t = row.get("tNw")
+            try:
+                t_val = float(raw_t)
+            except (TypeError, ValueError):
+                raise SystemExit("逐期权重：因子 %s 在 %s 期没有可用 tNw（%r）"
+                                 % (name, per["asOf"], raw_t))
+            if not np.isfinite(t_val):
+                raise SystemExit("逐期权重：因子 %s 在 %s 期 tNw 非有限（%r）"
+                                 % (name, per["asOf"], raw_t))
+            tstats[name] = t_val
         if unknown:
             raise SystemExit(
                 "逐期判定遇到未声明符号的档位 %s（因子 %s）；"
@@ -485,6 +528,7 @@ def period_signals(dates: Sequence[str], params: Dict[str, Any],
             "selected": [n for n in (per.get("selected") or []) if n in signs],
             "signs": signs,
             "verdicts": verdicts,
+            "tNw": tstats,
             "nSelected": len(signs),
             "nEvaluable": int(per.get("n_evaluable") or 0),
         })
@@ -546,6 +590,8 @@ def sign_steps(dates: Sequence[str], periods: Sequence[Dict[str, Any]],
             "nSelected": int(per.get("nSelected") or 0),
             "selected": list(per.get("selected") or []),
             "signs": dict(per.get("signs") or {}),
+            # T10a：逐期 tNw 随生效期一起搬进分段，供逐日权重使用。
+            "tNw": dict(per.get("tNw") or {}),
             "flipped": flips,
             "rows": rows,
             "from": str(dates[rows[0]]) if rows else None,
@@ -564,30 +610,80 @@ def _centered_rank(wide: pd.DataFrame, index: pd.Index,
     return wide.reindex(index=index, columns=list(columns)).rank(axis=1, pct=True) - 0.5
 
 
+def wf_weights(names: Sequence[str], tstats: Dict[str, float],
+               signs: Dict[str, int],
+               mode: str = WF_WEIGHT_MODE) -> Dict[str, float]:
+    """T10a：逐期权重。**唯一入口**，全样本 t/IC 不得进入本函数。
+
+        eff_t_i = tNw_i × verdict_sign_i
+        raw_i   = max(0, eff_t_i) ** 0.5
+        w_i     = raw_i / Σ raw_j
+
+    为什么用 `tNw × verdict_sign`：入选档位里「方向需翻转」的 tNw 本来是负的
+    （IC 与先验方向相反），乘 verdict 符号后才是「这个方向上有多可信」的强度。
+    再取正部 → 不会让反向因子拿到负权重，也不会靠全样本 |t| 复活前视。
+
+    全 0 时回落等权：避免除零，也避免「这一期所有因子都刚好 0 票」这种
+    数值事故把整轮打分做没。这里只记录权重数值，**不读 evald/tmap/cands**。
+
+    Args:
+        names: 该分段实际入选且有面板的因子。
+        tstats: `{因子: tNw}`，来自当期 `evaluate_period` 的 rows（cutoff 内）。
+        signs: `{因子: verdict 符号}`，VERDICT_SIGN。
+        mode: `"t_half"`（默认，t^0.5）/ `"equal"`（旧等权，A/B 用）。
+
+    Returns:
+        `{因子: 归一化权重}`，和为 1（names 为空时为 {}）。
+    """
+    n = len(names)
+    if n <= 0:
+        return {}
+    if mode == WF_WEIGHT_EQUAL:
+        return {name: 1.0 / n for name in names}
+    if mode != WF_WEIGHT_MODE:
+        raise ValueError("未知逐期权重口径 %r（可用 %s/%s）"
+                         % (mode, WF_WEIGHT_MODE, WF_WEIGHT_EQUAL))
+    raw: List[float] = []
+    for name in names:
+        t_val = float(tstats.get(name) or 0.0)
+        if not np.isfinite(t_val):
+            t_val = 0.0
+        eff = t_val * int(signs.get(name, 1))
+        raw.append(max(0.0, eff) ** 0.5)
+    total = float(sum(raw))
+    if total <= 0 or not np.isfinite(total):
+        return {name: 1.0 / n for name in names}
+    return {name: float(v) / total for name, v in zip(names, raw)}
+
+
 def build_walk_forward(conn: sqlite3.Connection, evald: Dict[str, Any],
                        axis: Sequence[str], params: Dict[str, Any],
                        start: Optional[str] = None, end: Optional[str] = None,
                        weight: str = "equal",
+                       weight_mode: str = WF_WEIGHT_MODE,
                        verbose: bool = True) -> Dict[str, Any]:
     """逐期 walk-forward 打分：每天只用「当时已有结论」的那套因子与方向。
 
     流程（四步，全部复用已有实现）：
         1. `RE.period_indices` 定期网格 → `RE.evaluate_period` 逐期判定
         2. `sign_steps` 把逐期结论摊成逐日阶梯（判据只在那里写一次）
-        3. 每个分段内，按该期入选集合与符号做**等权**合成
-        4. 同时用同一批 rank 矩阵算一份「全样本口径」对照（含轻度前视）
+    3. 每个分段内，按该期入选集合、符号与**逐期 t 值权重**合成（T10a，
+       默认 `t_half`；`weight_mode="equal"` 保留旧等权供 A/B）
+    4. 同时用同一批 rank 矩阵算一份「全样本口径」对照（含轻度前视）
 
     为什么不用 `pick_representatives`（簇内去冗余）
     ----------------------------------------------
     去冗余要 `|t|` 挑代表、要 `corr_matrix`，两者都是**全样本**量 ——
     那正是要消掉的第一处前视。逐期做相关聚类需要每期重算只用 `<= cut` 的
-    相关系数，成本与收益另算。所以逐期版**不做去冗余**，等权平均全部入选因子；
-    代价是高相关的一簇会重复计权，这条写进 `note` 里，不藏着。
+    相关系数，成本与收益另算。所以逐期版**不做去冗余**，全部入选因子都进合成
+    （权重由 `weight_mode` 决定，默认只用 cutoff 内的 tNw）；代价是高相关的一簇
+    会重复计权，这条写进 `note` 里，不藏着。
 
     Args:
         axis: 打分日期轴（必须与 `params` 的期网格同一条，否则 signAsOf 对不上）。
         params: 见 `wf_params()`。
-        weight: 仅为兼容旧签名保留 —— **逐期模式强制等权**（见下）。
+        weight: 仅为兼容旧签名保留 —— 只对**全样本对照**生效；逐期权重走
+            `weight_mode`，两者互不影响。
 
     Returns:
         `{"scores", "valid", "factors", "weights", "parts", "clusters", "tmap",
@@ -612,8 +708,9 @@ def build_walk_forward(conn: sqlite3.Connection, evald: Dict[str, Any],
             "（首个 cutoff 是 %s，晚于全部打分日），无法打分"
             % periods[0].get("icCutoff"))
 
-    if weight != "equal" and verbose:
-        print("    逐期模式强制等权（方向判断刚出过错，按 |t|/|IC| 加权会放大错误方向的权重）")
+    if verbose:
+        print("    逐期权重口径 %s（只取 <= icCutoff 的 tNw；`weight=%s` 只作用于"
+              "全样本对照）" % (weight_mode, weight))
 
     # ---- 全样本对照的因子集合（reps）也要在 union 里，省一次面板往返 ----
     cands: List[Dict[str, Any]] = []
@@ -660,7 +757,13 @@ def build_walk_forward(conn: sqlite3.Connection, evald: Dict[str, Any],
         names = [n for n in seg["selected"] if n in ranks]
         if not rows or not names:
             continue
-        w = np.full(len(names), 1.0 / len(names), dtype="float64")   # 等权
+        # ── T10a：权重只取自该生效期的 tNw（<= icCutoff），不读全样本量 ──
+        # 不变量：wf_weights 的输入 seg["tNw"] 来自 `evaluate_period` 的 rows，
+        # 那些 rows 只看了 `<= icCutoff(t)` 的 IC 序列；全样本 t/IC 只用于
+        # 全样本对照（下面的 fs_scores），**绝不进入本函数的权重计算**。
+        w_map = wf_weights(names, seg.get("tNw") or {}, seg.get("signs") or {},
+                           mode=weight_mode)
+        w = np.array([w_map[n] for n in names], dtype="float64")
         stack = np.stack([ranks[n].values[rows]
                           * float(prior_dir[n] * int(seg["signs"][n]))
                           for n in names], axis=0)
@@ -721,11 +824,14 @@ def build_walk_forward(conn: sqlite3.Connection, evald: Dict[str, Any],
 
     # ---- 合成权重与贡献（按当前生效期的**有效方向** d_eff）----
     used = [n for n in last["selected"] if n in ranks]
-    w_eq = (1.0 / len(used)) if used else 0.0
-    weights = {n: w_eq for n in used}
-    # 贡献必须与综合分同口径：`d_eff`（先验 × verdict）而不是只乘 verdict 符号，
-    # 否则 direction=-1 的因子在页面上的贡献是反的，用户会看到「排名靠前却是负分」
-    parts = {n: (ranks[n] if signed[n] > 0 else ranks[n] * -1.0) for n in used}
+    # T10a：权重口径与逐日打分一致（`wf_weights` 是唯一入口）。
+    # `weights` 是页面展示与 A/B 对照的权威值：t_half 下不再是等权。
+    weights = wf_weights(used, last.get("tNw") or {}, last.get("signs") or {},
+                         mode=weight_mode)
+    # 贡献必须与综合分**同口径**：方向用 d_eff（先验 × verdict），
+    # 幅度再乘同一份 w —— 否则「贡献加总 = 综合分」会在 t 加权后失效。
+    parts = {n: (ranks[n] if signed[n] > 0 else ranks[n] * -1.0) * weights[n]
+             for n in used}
 
     # ---- 全样本口径对照（含轻度前视，**只作指标对照，不出名单**）----
     fs_scores: Optional[pd.DataFrame] = None
@@ -754,14 +860,17 @@ def build_walk_forward(conn: sqlite3.Connection, evald: Dict[str, Any],
         # `fs.notna()`（恒为 1）冒充，导致对照名单永远为空、却报错在别处。
         fs_scores, fs_valid = combine_parts(fs_parts, fs_weights)
 
-    note = ("逐期 walk-forward：因子名单与方向每 %d 个交易日只用当时可得的数据"
-            "（<= icCutoff）重定一次；每日按当日生效的那一套等权合成。"
+    note = ("逐期 walk-forward：因子名单、方向与权重每 %d 个交易日只用当时可得的"
+            "数据（<= icCutoff）重定一次；每日按当日生效的那一套%s合成。"
             "为了让挑选本身也不含前视，逐期版**不做**相关簇去冗余"
             "（去冗余要用全样本 |t| 与全样本相关矩阵，那是另一处前视）。"
-            % int(params["rollStep"]))
+            % (int(params["rollStep"]),
+               "等权" if weight_mode == WF_WEIGHT_EQUAL
+               else "t 值加权（tNw×方向，取正部后开平方再归一）"))
 
     return {
         "mode": MODE_WF,
+        "weightMode": weight_mode,
         "scores": scores,
         "valid": valid,
         "factors": used,
@@ -772,6 +881,15 @@ def build_walk_forward(conn: sqlite3.Connection, evald: Dict[str, Any],
         "panels": {},
         "directionBasis": directionBasis,
         "signAsOf": signAsOf,
+        # T10a：逐期权重留档 —— 页面/测试可核对某期权重确实只用了当期 cutoff 内的
+        # tNw，而不是全样本 t（全样本量只在 `scoresFullSample` 那一路）。
+        "periodWeights": [{
+            "asOf": str(p["asOf"]), "icCutoff": str(p["icCutoff"]),
+            "tNw": dict(p.get("tNw") or {}),
+            "weights": wf_weights([n for n in p.get("selected") or [] if n in ranks],
+                                  p.get("tNw") or {}, p.get("signs") or {},
+                                  mode=weight_mode),
+        } for p in periods],
         "periods": [{k: p[k] for k in ("tIndex", "asOf", "icCutoff", "selected",
                                        "nSelected", "nEvaluable")} for p in periods],
         "segments": segments,
@@ -793,6 +911,7 @@ def build_scores(conn: sqlite3.Connection, evald: Dict[str, Any],
                  only: Optional[List[str]] = None, mode: str = MODE_WF,
                  horizon: int = 5, roll_step: int = 20,
                  roll_window: int = 120,
+                 weight_mode: str = WF_WEIGHT_MODE,
                  axis: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """构建每日每只股票的综合分（默认逐期 walk-forward）。
 
@@ -801,6 +920,8 @@ def build_scores(conn: sqlite3.Connection, evald: Dict[str, Any],
         only: 显式指定因子名 → 强制走 legacy 路径（显式名单本身就不需要逐期重选）。
         axis: 打分日期轴；None 时用 `factor_ts` 的面板轴（生产）/ 面板自身的并集。
         roll_step / roll_window: 期网格口径，必须与 `rolling_eval` 一致。
+        weight_mode: 逐期权重口径，`"t_half"`（默认）/`"equal"`（A/B 对照）。
+            仅对 walkforward 生效；legacy 仍用 `weight`（equal/ic/t）。
 
     Returns:
         见 `build_walk_forward` / `_build_scores_legacy`。
@@ -816,7 +937,7 @@ def build_scores(conn: sqlite3.Connection, evald: Dict[str, Any],
     return build_walk_forward(conn, evald, dates,
                               wf_params(horizon, roll_step, roll_window),
                               start=start, end=end, weight=weight,
-                              verbose=verbose)
+                              weight_mode=weight_mode, verbose=verbose)
 
 
 def _score_axis(conn: sqlite3.Connection, start: Optional[str],
@@ -973,21 +1094,30 @@ def validate_costed(scores: pd.DataFrame, valid: pd.DataFrame,
                     cost_multiplier: float = 1.0, min_trades: int = 50,
                     capital: float = 1_000_000.0,
                     n_unsettled: int = 0,
-                    volume_wide: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+                    volume_wide: Optional[pd.DataFrame] = None,
+                    cost_factor_wide: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
     """同一份 fwd 上算毛/净两条链；IC 只做诊断，判定只看净年化与 NW t。
 
     落盘字段名严格按架构契约 §7.3（`netTop10Annual` / `n_trades` /
     `gate.actual` / 小写 verdict），旧名作附加别名保留。
+
+    `cost_factor_wide` 非空时走 T10b 分层冲击口径（逐格 k）；
+    不传则保持 T08 统一费率口径（逐日 k[d]）—— 两条路共用其余费率与门槛。
     """
     k = TC.adjust_factor(list(scores.index), int(horizon),
                          cost_profile, cost_multiplier)
-    fwd_net = TC.net_forward(fwd.reindex(index=scores.index), k)
+    if cost_factor_wide is not None and not cost_factor_wide.empty:
+        fwd_net = TC.net_forward_wide(fwd.reindex(index=scores.index),
+                                      cost_factor_wide)
+    else:
+        fwd_net = TC.net_forward(fwd.reindex(index=scores.index), k)
     gross_ic = fe.daily_ic(scores, fwd, min_stocks=100).dropna()
     net_ic = fe.daily_ic(scores, fwd_net, min_stocks=100).dropna()
     trade = TC.paper_trade(scores, valid, fwd, k, top_n=top, horizon=horizon,
                            min_valid_factors=2, min_trades=min_trades,
                            capital=capital, profile=cost_profile,
-                           multiplier=cost_multiplier, volume_wide=volume_wide)
+                           multiplier=cost_multiplier, volume_wide=volume_wide,
+                           cost_factor_wide=cost_factor_wide)
 
     # 十分组价差（第1组 - 第10组）按**净**收益算：这才是"扣费后还有没有分层"
     # 的直接证据；毛口径的 groups 留在顶层 validation，两处不互相覆盖。
@@ -1068,29 +1198,13 @@ def _json_costed(costed: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
             for k, v in costed.items() if k not in drop}
 
 
-def cost_sensitivity(scores: pd.DataFrame, valid: pd.DataFrame,
-                     fwd: pd.DataFrame, close_wide: pd.DataFrame,
-                     horizon: int = 5, entry: str = "s1_open",
-                     top: int = 10, cost_profile: str = "a_share",
-                     cost_multiplier: float = 1.0, min_trades: int = 50,
-                     capital: float = 1_000_000.0,
-                     volume_wide: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
-    """全成本项翻倍：比较**净年化**，不是比较 IC（IC 对统一成本天然不变）。"""
-    base = validate_costed(scores, valid, fwd, close_wide, horizon=horizon,
-                           entry=entry, top=top, cost_profile=cost_profile,
-                           cost_multiplier=cost_multiplier, min_trades=min_trades,
-                           capital=capital, volume_wide=volume_wide)
-    twice = validate_costed(scores, valid, fwd, close_wide, horizon=horizon,
-                            entry=entry, top=top, cost_profile=cost_profile,
-                            cost_multiplier=float(cost_multiplier) * 2.0,
-                            min_trades=min_trades, capital=capital,
-                            volume_wide=volume_wide)
+def _judge_sensitivity(base: Dict[str, Any], twice: Dict[str, Any],
+                       thresholds: Dict[str, float]) -> tuple:
+    """翻倍敏感性的唯一判定入口（统一费率与分层口径共用，不许分叉）。"""
     net1 = float(base.get("netTop10Annual") or 0.0)
     net2 = float(twice.get("netTop10Annual") or 0.0)
     t2 = twice.get("tNw")
     retained = (net2 / net1) if net1 > 0 else 0.0
-    thresholds = {"minRetained": 0.5, "minT": 2.0}
-
     if not (base.get("gate") or {}).get("passed") or not (twice.get("gate") or {}).get("passed"):
         verdict = "insufficient"
         note = "基准或翻倍口径样本量未达门槛，成本敏感性无法判定（不等于 fail）"
@@ -1108,7 +1222,41 @@ def cost_sensitivity(scores: pd.DataFrame, valid: pd.DataFrame,
                 "不足以确认成本冲击下的稳健性"
                 % (net2 * 100, ("%.2f" % float(t2)) if t2 is not None else "—",
                    retained * 100))
-    return {
+    return verdict, note, net1, net2, t2, retained
+
+
+def cost_sensitivity(scores: pd.DataFrame, valid: pd.DataFrame,
+                     fwd: pd.DataFrame, close_wide: pd.DataFrame,
+                     horizon: int = 5, entry: str = "s1_open",
+                     top: int = 10, cost_profile: str = "a_share",
+                     cost_multiplier: float = 1.0, min_trades: int = 50,
+                     capital: float = 1_000_000.0,
+                     volume_wide: Optional[pd.DataFrame] = None,
+                     liquidity: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """全成本项翻倍：比较**净年化**，不是比较 IC（IC 对统一成本天然不变）。
+
+    T10b：传 `liquidity`（`liquidity_stress()` 的产物）时，**主 verdict 用
+    分层冲击口径**；统一费率的结果不丢，单独落在 `uniform` / `uniformVerdict`。
+    不传时保持 T08 行为（主 verdict 就是统一费率），供旧调用与 A/B 对照。
+    """
+    base = validate_costed(scores, valid, fwd, close_wide, horizon=horizon,
+                           entry=entry, top=top, cost_profile=cost_profile,
+                           cost_multiplier=cost_multiplier, min_trades=min_trades,
+                           capital=capital, volume_wide=volume_wide)
+    twice = validate_costed(scores, valid, fwd, close_wide, horizon=horizon,
+                            entry=entry, top=top, cost_profile=cost_profile,
+                            cost_multiplier=float(cost_multiplier) * 2.0,
+                            min_trades=min_trades, capital=capital,
+                            volume_wide=volume_wide)
+    thresholds = {"minRetained": 0.5, "minT": 2.0}
+    verdict, note, net1, net2, t2, retained = _judge_sensitivity(base, twice, thresholds)
+    uniform = {
+        "verdict": verdict, "note": note,
+        "net1": fe_num(net1), "net2": fe_num(net2),
+        "tNw2": fe_num(t2), "retainedEdge": fe_num(retained),
+        "basis": "uniform-rate",
+    }
+    out: Dict[str, Any] = {
         "base": _json_costed(base),
         "doubled": _json_costed(twice),
         "net1": fe_num(net1), "net2": fe_num(net2),
@@ -1119,6 +1267,102 @@ def cost_sensitivity(scores: pd.DataFrame, valid: pd.DataFrame,
         "note": note,
         "criterion": "样本不足→insufficient; net2<=0→fail; "
                      "net2>0 & tNw2>=2 & retainedEdge>=0.5→pass; else weak",
+        "basis": "uniform-rate",
+        # 统一费率口径单独留档：主 verdict 改分层后仍可 A/B 对照
+        "uniformVerdict": verdict,
+        "uniform": uniform,
+    }
+    if liquidity:
+        # T10b：主字段全部换成分层冲击口径；统一费率留在 uniform* 里。
+        out.update({
+            "basis": "tiered-impact",
+            "verdict": str(liquidity.get("verdict") or "insufficient"),
+            "note": str(liquidity.get("note") or ""),
+            "net1": fe_num(liquidity.get("net1")),
+            "net2": fe_num(liquidity.get("net2")),
+            "tNw2": fe_num(liquidity.get("tNw2")),
+            "retainedEdge": fe_num(liquidity.get("retainedEdge")),
+            "base": _json_costed(liquidity.get("base") or {}),
+            "doubled": _json_costed(liquidity.get("doubled") or {}),
+            "nLiquidityCapped": int(liquidity.get("nLiquidityCapped") or 0),
+            "noteUniform": ("统一费率口径 verdict=%s（净年化 %s / 翻倍 %s）；"
+                            "主判定改用分层冲击成本，统一费率仅并列展示。"
+                            % (uniform["verdict"], uniform["net1"], uniform["net2"])),
+        })
+    return out
+
+
+def liquidity_stress(scores: pd.DataFrame, valid: pd.DataFrame,
+                     fwd: pd.DataFrame, close_wide: pd.DataFrame,
+                     volume_wide: Optional[pd.DataFrame] = None,
+                     horizon: int = 5, entry: str = "s1_open",
+                     top: int = 10, cost_profile: str = "a_share",
+                     cost_multiplier: float = 1.0, min_trades: int = 50,
+                     capital: float = 1_000_000.0,
+                     n_unsettled: int = 0,
+                     uniform_costed_verdict: Optional[str] = None) -> Dict[str, Any]:
+    """T10b：分层冲击成本下的扣费验证（含成交额污染样本压制）。
+
+    统一费率下 `fwd_net=(1+fwd)*k[d]-1` 对 rank IC 是单调变换；分层后
+    `k[i,s]` 随个股流动性变化，**IC 终于含成本信息**，但判定仍只看净年化、
+    NW t、翻倍敏感性与参数簇 —— 不因为「这次 IC 变了」就拿 IC 当证据。
+
+    主 verdict 用分层口径；统一费率的结果通过 `cost_sensitivity(liquidity=…)`
+    的 `uniform*` 字段并列保留，绝不覆盖 `validation.costed` 等 T08 字段。
+    """
+    tiers = TC.liquidity_tiers(close_wide, volume_wide,
+                               list(scores.index), list(scores.columns))
+    tier_mat: pd.DataFrame = tiers["tiers"]
+    kw1 = TC.tiered_cost_factor(list(scores.index), int(horizon), tier_mat,
+                                cost_profile, float(cost_multiplier))
+    kw2 = TC.tiered_cost_factor(list(scores.index), int(horizon), tier_mat,
+                                cost_profile, float(cost_multiplier) * 2.0)
+
+    base = validate_costed(scores, valid, fwd, close_wide, horizon=int(horizon),
+                           entry=entry, top=top, cost_profile=cost_profile,
+                           cost_multiplier=cost_multiplier, min_trades=min_trades,
+                           capital=capital, n_unsettled=int(n_unsettled),
+                           volume_wide=volume_wide, cost_factor_wide=kw1)
+    twice = validate_costed(scores, valid, fwd, close_wide, horizon=int(horizon),
+                            entry=entry, top=top, cost_profile=cost_profile,
+                            cost_multiplier=float(cost_multiplier) * 2.0,
+                            min_trades=min_trades, capital=capital,
+                            n_unsettled=int(n_unsettled),
+                            volume_wide=volume_wide, cost_factor_wide=kw2)
+    thresholds = {"minRetained": 0.5, "minT": 2.0}
+    verdict, note, net1, net2, t2, retained = _judge_sensitivity(base, twice, thresholds)
+
+    arr = tier_mat.to_numpy()
+    dist = []
+    for i, mult in enumerate(TC.LIQUIDITY_MULTIPLIERS):
+        cnt = int((arr == i).sum()) if arr.size else 0
+        dist.append({"tier": i, "slippageMultiplier": float(mult),
+                     "cells": cnt,
+                     "share": fe_num(cnt / float(arr.size)) if arr.size else None})
+    return {
+        "basis": "tiered-impact",
+        "verdict": verdict,
+        "note": note,
+        "costed": _json_costed(base),
+        "base": _json_costed(base),
+        "doubled": _json_costed(twice),
+        "net1": fe_num(net1), "net2": fe_num(net2),
+        "tNw2": fe_num(t2), "retainedEdge": fe_num(retained),
+        "thresholds": thresholds,
+        "nLiquidityCapped": int(tiers.get("nLiquidityCapped") or 0),
+        "nUnrated": int(tiers.get("nUnrated") or 0),
+        "tierNote": str(tiers.get("note") or ""),
+        "multipliers": [float(v) for v in TC.LIQUIDITY_MULTIPLIERS],
+        "tierDistribution": dist,
+        "uniformCostedVerdict": uniform_costed_verdict,
+        "notCovered": [
+            "五分位滑点倍率 %s 是主观压力参数，不是监管费率或实测冲击函数"
+            % list(TC.LIQUIDITY_MULTIPLIERS),
+            "成交额用 close×volume 近似，无逐笔成交与订单簿深度",
+            "一字涨停/跌停无法从日线判定，仍按 open/volume 剔除明确不可买的票",
+        ],
+        "criterion": "与主敏感性同门槛，只是把滑点按流动性五分位分层；"
+                     "污染样本按最差档并计入 nLiquidityCapped",
     }
 
 
@@ -1286,12 +1530,16 @@ def aggregate_evidence(settlement: Dict[str, Any],
                        sensitivity: Optional[Dict[str, Any]],
                        robustness: Optional[Dict[str, Any]],
                        enforce_gate: bool = False,
-                       gate_mode: str = "warn") -> Dict[str, Any]:
+                       gate_mode: str = "warn",
+                       liquidity: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """证据门槛聚合。**优先级写死，不让某一处 fail 被别处的 pass 盖掉。**
 
     优先级：结算失败 → fail > 样本门槛不过 → insufficient >
     costed/翻倍/参数簇任一 fail → fail > 任一 weak → weak > pass。
     `failed` 是前端 freshness 直接读的字段；`reasons` 只作旧别名。
+
+    T10b：传 `liquidity` 时主判定改用**分层冲击口径**（分层扣费 + 分层翻倍），
+    统一费率 verdict 单独落在 `uniformVerdicts` 并列展示，不参与主判定。
     """
     failed: List[str] = []
     if not settlement.get("ok"):
@@ -1307,10 +1555,16 @@ def aggregate_evidence(settlement: Dict[str, Any],
         level = "insufficient"
     else:
         verdicts: List[tuple] = []
-        if costed and costed.get("verdict"):
-            verdicts.append(("扣费后", str(costed.get("verdict"))))
-        if sensitivity:
-            verdicts.append(("费用翻倍", str(sensitivity.get("verdict"))))
+        if liquidity:
+            lc = liquidity.get("costed") or {}
+            verdicts.append(("分层扣费后", str(lc.get("verdict") or "insufficient")))
+            verdicts.append(("分层费用翻倍",
+                             str(liquidity.get("verdict") or "insufficient")))
+        else:
+            if costed and costed.get("verdict"):
+                verdicts.append(("扣费后", str(costed.get("verdict"))))
+            if sensitivity:
+                verdicts.append(("费用翻倍", str(sensitivity.get("verdict"))))
         if robustness:
             verdicts.append(("参数簇", str(robustness.get("verdict"))))
         if any(v in ("fail", "insufficient") for _n, v in verdicts):
@@ -1329,6 +1583,14 @@ def aggregate_evidence(settlement: Dict[str, Any],
         "failed": failed,
         "mode": "enforce" if mode == "enforce" else "warn",
         "note": note,
+        # T10b：主判定成本口径 + 统一费率并列留档（页面据此写明依据）
+        "basis": "tiered-impact" if liquidity else "uniform-rate",
+        "uniformVerdicts": ({
+            "costed": str((costed or {}).get("verdict") or "insufficient"),
+            "sensitivity": str((sensitivity or {}).get("uniformVerdict")
+                               or (sensitivity or {}).get("verdict") or "insufficient"),
+            "note": "统一费率仅并列展示，不参与主判定",
+        } if liquidity else None),
         # ── 旧别名（附加）──
         "reasons": failed,
         "enforceGate": bool(enforce_gate),
@@ -1616,6 +1878,7 @@ def generate(conn: sqlite3.Connection, eval_path: str = EVAL, out: str = OUT,
              cost_profile: str = "a_share", cost_multiplier: float = 1.0,
              min_trades: int = 50, gate_mode: str = "warn",
              enforce_gate: bool = False, run_robustness: bool = True,
+             weight_mode: str = WF_WEIGHT_MODE,
              verbose: bool = True) -> Dict[str, Any]:
     """打分并写 `data/factor_score.json`（供 `run_factor_pipeline.step_score` 调用）。
 
@@ -1631,6 +1894,7 @@ def generate(conn: sqlite3.Connection, eval_path: str = EVAL, out: str = OUT,
         min_trades: 纸面交易最低笔数（另需 nBuyDates>=10 且 nDays>=50）。
         gate_mode: `"warn"`（默认，写盘照常、证据不足写 warnings）；
             `"enforce"` 等价于 `enforce_gate=True`。
+        weight_mode: T10a 逐期权重口径 `"t_half"`（默认）/ `"equal"`（A/B）。
         enforce_gate: 只有显式为真，才在 `_write_json_atomic()` 之前拦下未过门槛的名单。
 
     Returns:
@@ -1653,7 +1917,7 @@ def generate(conn: sqlite3.Connection, eval_path: str = EVAL, out: str = OUT,
         built = build_scores(conn, evald, start=start, end=end, weight=weight,
                              only=only, verbose=verbose, mode=mode,
                              horizon=horizon, roll_step=roll_step,
-                             roll_window=roll_window)
+                             roll_window=roll_window, weight_mode=weight_mode)
     except SystemExit as exc:
         msg = str(exc) or ""
         if mode == MODE_WF and ("不足 horizon" in msg or "没有可用期" in msg
@@ -1788,11 +2052,19 @@ def generate(conn: sqlite3.Connection, eval_path: str = EVAL, out: str = OUT,
                              volume_wide=volume_wide)
     v["costed"] = _json_costed(costed)
     v["icCostNote"] = COST_IC_NOTE
+    # T10b：分层冲击成本单列一段；validation.costed / cost 段仍是统一费率，
+    # 一个字节都不覆盖 —— 页面并列展示两套口径，主判定只认分层。
+    liquidity = liquidity_stress(
+        scores, valid, fwd, close_wide, volume_wide=volume_wide,
+        horizon=horizon, entry=entry, top=top, cost_profile=cost_profile,
+        cost_multiplier=cost_multiplier, min_trades=min_trades,
+        n_unsettled=int(settlement.get("nUnsettled") or 0),
+        uniform_costed_verdict=str(costed.get("verdict") or "insufficient"))
     sensitivity = cost_sensitivity(scores, valid, fwd, close_wide, horizon=horizon,
                                    entry=entry, top=top, cost_profile=cost_profile,
                                    cost_multiplier=cost_multiplier,
                                    min_trades=min_trades,
-                                   volume_wide=volume_wide)
+                                   volume_wide=volume_wide, liquidity=liquidity)
     robustness: Optional[Dict[str, Any]] = None
     if run_robustness:
         robustness = robustness_grid(
@@ -1833,14 +2105,16 @@ def generate(conn: sqlite3.Connection, eval_path: str = EVAL, out: str = OUT,
 
     gate = aggregate_evidence(settlement, costed, sensitivity, robustness,
                               enforce_gate=bool(enforce_gate or gate_mode == "enforce"),
-                              gate_mode=gate_mode)
+                              gate_mode=gate_mode, liquidity=liquidity)
     if verbose:
-        print("\n扣费验证：净年化 %s / 翻倍 %s（%s）| 结算 %s | 证据门槛 %s"
-              % (("%+.2f%%" % (float(costed["annualNet"]) * 100))
-                 if costed.get("annualNet") is not None else "—",
-                 ("%+.2f%%" % (float(sensitivity["net2"]) * 100))
-                 if sensitivity.get("net2") is not None else "—",
-                 sensitivity.get("verdict"),
+        print("\n扣费验证（主判定：分层冲击成本）：净年化 %s / 翻倍 %s（%s）"
+              "| 统一费率 %s | 结算 %s | 证据门槛 %s"
+              % (("%+.2f%%" % (float(liquidity["net1"]) * 100))
+                 if liquidity.get("net1") is not None else "—",
+                 ("%+.2f%%" % (float(liquidity["net2"]) * 100))
+                 if liquidity.get("net2") is not None else "—",
+                 liquidity.get("verdict"),
+                 sensitivity.get("uniformVerdict"),
                  "ok" if settlement["ok"] else "FAIL",
                  gate["level"]))
 
@@ -1907,12 +2181,23 @@ def generate(conn: sqlite3.Connection, eval_path: str = EVAL, out: str = OUT,
         "mode": built.get("mode") or MODE_WF,
         "modeNote": built.get("note"),
         "weight": weight,
+        # T10a：权重口径进产物，页面/报告能一眼看到这版名单是按什么加权的
+        "weightMode": built.get("weightMode") or (
+            weight_mode if built.get("mode") == MODE_WF else "legacy"),
         "horizon": horizon,
         "entry": entry,
         "factors": built["factors"],
         # directionEff / flipped 只对当前生效期的那批因子有意义（见 directionBasis）
         "factorMeta": factor_meta(built["factors"], sign_map=sign_map),
         "weights": {k: fe_num(w) for k, w in (built.get("weights") or {}).items()},
+        # T10a：逐期权重留档（每期的 cutoff 内 tNw + 归一化权重）。
+        # 页面/QA 可据此核对「某期权重只用了当期 cutoff 前的 IC」，不是全样本 t。
+        "periodWeights": [{
+            "asOf": str(p.get("asOf") or ""),
+            "icCutoff": str(p.get("icCutoff") or ""),
+            "tNw": {k: fe_num(v) for k, v in (p.get("tNw") or {}).items()},
+            "weights": {k: fe_num(v) for k, v in (p.get("weights") or {}).items()},
+        } for p in (built.get("periodWeights") or [])],
         "clusters": built["clusters"],
         "tmap": {k: fe_num(v2) for k, v2 in (built.get("tmap") or {}).items()},
         "validation": v,
@@ -1921,9 +2206,15 @@ def generate(conn: sqlite3.Connection, eval_path: str = EVAL, out: str = OUT,
         "validationFullSample": v_full,
         # ── T08 扣费验证链六段 ──
         "cost": cost_payload,
+        # T10b：分层冲击成本独立成段；`cost` / `validation.costed` 仍是统一费率。
+        # `nLiquidityCapped>0` 表示有成交额/成交量异常样本被压到最差档。
+        "liquidityStress": liquidity,
         "settlement": settlement,
         "costSensitivity": sensitivity,
         "robustness": robustness,
+        # §8.2.4 / §8.9 第 10 项：价格口径修复的两条 known limitation，
+        # 不判废、不掩盖，逐字进顶层 notCovered（与 settlement.notCovered 同纪律）。
+        "notCovered": list(PRICE_CALIBER_NOT_COVERED),
         "evidenceGate": gate,
         "gateMode": gate_mode,
         # 当前生效期的方向依据：谁被翻了、翻成什么符号
@@ -1981,7 +2272,11 @@ def main() -> int:
     ap.add_argument("--entry", default="s1_open")
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--weight", choices=["equal", "ic", "t"], default="equal",
-                    help="合成分的加权方式；默认等权，最不容易过拟合")
+                    help="全样本对照版的加权方式；逐期主口径请用 --weight-mode")
+    ap.add_argument("--weight-mode", choices=[WF_WEIGHT_MODE, WF_WEIGHT_EQUAL],
+                    default=WF_WEIGHT_MODE,
+                    help="逐期权重口径：t_half（默认，只用 cutoff 内 tNw 的 t^0.5）"
+                         "/ equal（旧等权，A/B 对照用）")
     ap.add_argument("--recent-filter", choices=["inherit", "drop"], default="inherit",
                     help="inherit（默认）= 只继承上一版 recentOnly 并打 deprecated；"
                          "drop = 现场重算一版对照（手动 bat 用）")
@@ -2013,26 +2308,44 @@ def main() -> int:
     if args.horizon < 1:
         raise SystemExit("--horizon 必须 >= 1")
 
-    conn = sqlite3.connect(args.db)
+    # T12 缺口 2：独立 CLI 的 --db 必须驱动落盘路径（否则 --out 默认写生产
+    # data/factor_score.json）。整个打分/写盘包在 try/finally 里，退出必还原。
+    import io_bindings
+    _default_out = OUT                      # argparse 已冻结到生产默认（相对路径）
+    _default_eval = EVAL                    # 同上：--eval 有一样的冻结问题
+    tok = io_bindings.bind_for_db(args.db)
     try:
-        res = generate(conn, eval_path=args.eval_path, out=args.out,
-                       horizon=args.horizon, entry=args.entry, top=args.top,
-                       weight=args.weight, recent_filter=args.recent_filter,
-                       only=[s.strip() for s in args.factors.split(",") if s.strip()] or None,
-                       start=args.start, end=args.end,
-                       factor_time=args.factor_time,
-                       mode=MODE_LEGACY if args.legacy else MODE_WF,
-                       roll_step=args.roll_step, roll_window=args.roll_window,
-                       cost_profile=args.cost_profile,
-                       cost_multiplier=args.cost_multiplier,
-                       min_trades=args.min_trades,
-                       gate_mode=args.gate_mode,
-                       enforce_gate=args.enforce_gate,
-                       run_robustness=not args.no_robustness,
-                       verbose=True)
+        # argparse 在 add_argument 时就把默认值冻结成生产路径，post-parse 的全局
+        # 改写不会反映到 args.*；且 `python factor_score.py` 时 io_bindings 里
+        # `import factor_score` 拿到的是另一份模块对象（__main__ 的全局不受影响）。
+        # 故必须用 resolve_out 显式换算。
+        if args.out == _default_out:
+            args.out = io_bindings.resolve_out(args.db, _default_out)
+        if args.eval_path == _default_eval:
+            args.eval_path = io_bindings.resolve_out(args.db, _default_eval)
+        conn = sqlite3.connect(args.db)
+        try:
+            res = generate(conn, eval_path=args.eval_path, out=args.out,
+                           horizon=args.horizon, entry=args.entry, top=args.top,
+                           weight=args.weight, recent_filter=args.recent_filter,
+                           only=[s.strip() for s in args.factors.split(",") if s.strip()] or None,
+                           start=args.start, end=args.end,
+                           factor_time=args.factor_time,
+                           mode=MODE_LEGACY if args.legacy else MODE_WF,
+                           weight_mode=args.weight_mode,
+                           roll_step=args.roll_step, roll_window=args.roll_window,
+                           cost_profile=args.cost_profile,
+                           cost_multiplier=args.cost_multiplier,
+                           min_trades=args.min_trades,
+                           gate_mode=args.gate_mode,
+                           enforce_gate=args.enforce_gate,
+                           run_robustness=not args.no_robustness,
+                           verbose=True)
+        finally:
+            conn.close()
+        return 0 if res.get("ok") else 1
     finally:
-        conn.close()
-    return 0 if res.get("ok") else 1
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

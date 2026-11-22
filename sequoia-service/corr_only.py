@@ -72,47 +72,60 @@ def main() -> int:
     ap.add_argument("--max-dates", type=int, default=60, help="等距抽样到多少个交易日")
     ap.add_argument("--out", default=None, help="默认原地写回 --eval")
     args = ap.parse_args()
-
-    path = args.out or args.eval_path
-    payload = json.load(open(args.eval_path, encoding="utf-8"))
-    factors = [n for n, v in (payload.get("factors") or {}).items()
-               if isinstance(v, dict) and "rank_ic" in v]
-    if len(factors) < 2:
-        raise SystemExit("评估结果里可用因子不足 2 个，无法算相关")
-
-    t0 = time.time()
-    conn = sqlite3.connect(args.db, timeout=60)
+    # T13 穿库修复：独立 CLI 必须跟随 --db。没有这层绑定时，`--db <临时库>`
+    # 只换了主库，产物仍按模块常量写进生产 data/ —— 临时库的结论会覆盖真结论。
+    # bind 放在 try 之外：fail-closed 抛错时没有 token 可还，塞进 try 只会误导。
+    # `--out` 默认 = `--eval`，而 `--eval` 默认就是生产 eval。
+    import io_bindings
+    _default_eval = EVAL                # bind 之前抓「出厂默认」（相对路径）
+    tok = io_bindings.bind_for_db(args.db)
     try:
-        panels = load_recent_panels(conn, factors, args.days)
+        if args.eval_path == _default_eval:
+            args.eval_path = io_bindings.resolve_out(args.db, _default_eval)
+        # --out 默认 None 表示「原地写回 --eval」，跟随上面已换算过的路径即可。
+
+        path = args.out or args.eval_path
+        payload = json.load(open(args.eval_path, encoding="utf-8"))
+        factors = [n for n, v in (payload.get("factors") or {}).items()
+                   if isinstance(v, dict) and "rank_ic" in v]
+        if len(factors) < 2:
+            raise SystemExit("评估结果里可用因子不足 2 个，无法算相关")
+
+        t0 = time.time()
+        conn = sqlite3.connect(args.db, timeout=60)
+        try:
+            panels = load_recent_panels(conn, factors, args.days)
+        finally:
+            conn.close()
+
+        matrix = fe.corr_matrix(panels, max_dates=args.max_dates)
+        payload["corr_matrix"] = matrix
+        meta = payload.setdefault("meta", {})
+        meta["corrWindow"] = {"days": args.days, "maxDates": args.max_dates,
+                              "note": "相关矩阵只用最近这段交易日估计（相关是局部属性），"
+                                      "其余指标为全样本"}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+
+        # 自检：对角线为 1、有值的格子数、极端相关对
+        names = [n for n in matrix if matrix[n]]
+        diag_ok = all(abs((matrix[n].get(n) or 0) - 1.0) < 1e-9 for n in names)
+        vals = []
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                v = matrix[a].get(b)
+                if v is not None:
+                    vals.append((abs(v), v, a, b))
+        vals.sort(reverse=True)
+        print("  对角线全为 1：%s" % ("是" if diag_ok else "否"))
+        print("  有效相关对：%d / %d" % (len(vals), len(names) * (len(names) - 1) // 2))
+        print("  相关性最强的 5 对（|rho| 越大越像同一个东西）：")
+        for a, v, x, y in vals[:5]:
+            print("    %-16s %-16s rho=%+.3f" % (x, y, v))
+        print("  耗时 %.1fs，已写 %s" % (time.time() - t0, path))
+        return 0 if diag_ok else 1
     finally:
-        conn.close()
-
-    matrix = fe.corr_matrix(panels, max_dates=args.max_dates)
-    payload["corr_matrix"] = matrix
-    meta = payload.setdefault("meta", {})
-    meta["corrWindow"] = {"days": args.days, "maxDates": args.max_dates,
-                          "note": "相关矩阵只用最近这段交易日估计（相关是局部属性），"
-                                  "其余指标为全样本"}
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-
-    # 自检：对角线为 1、有值的格子数、极端相关对
-    names = [n for n in matrix if matrix[n]]
-    diag_ok = all(abs((matrix[n].get(n) or 0) - 1.0) < 1e-9 for n in names)
-    vals = []
-    for i, a in enumerate(names):
-        for b in names[i + 1:]:
-            v = matrix[a].get(b)
-            if v is not None:
-                vals.append((abs(v), v, a, b))
-    vals.sort(reverse=True)
-    print("  对角线全为 1：%s" % ("是" if diag_ok else "否"))
-    print("  有效相关对：%d / %d" % (len(vals), len(names) * (len(names) - 1) // 2))
-    print("  相关性最强的 5 对（|rho| 越大越像同一个东西）：")
-    for a, v, x, y in vals[:5]:
-        print("    %-16s %-16s rho=%+.3f" % (x, y, v))
-    print("  耗时 %.1fs，已写 %s" % (time.time() - t0, path))
-    return 0 if diag_ok else 1
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

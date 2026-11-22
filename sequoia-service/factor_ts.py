@@ -1155,38 +1155,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--groups", type=int, default=DEFAULTS["nGroups"])
     args = ap.parse_args(argv)
 
-    if args.info:
-        s = summary()
-        print(json.dumps(s, ensure_ascii=False, indent=2))
-        return 0
-    if args.reconcile:
-        info = reconcile_with_eval()
-        print(json.dumps(info, ensure_ascii=False, indent=2))
-        return 0
-    if not (args.build or args.append):
-        ap.print_help()
-        return 0
-
-    prm = {"horizon": args.horizon, "entry": args.entry,
-           "minStocks": args.min_stocks, "nGroups": args.groups}
-    conn = sqlite3.connect(args.db, timeout=120)
+    # T12 缺口 2：独立 CLI 的 --db 必须驱动落盘路径，否则 `--append --db <临时库>`
+    # 会把 npz 写进生产 data/factor_ts。整段逻辑包在 try/finally 里，退出必还原。
+    import io_bindings
+    tok = io_bindings.bind_for_db(args.db)
     try:
-        fwd = _load_bundle(conn, prm)
-        if args.build:
-            res = ensure(conn, fwd, prm, verbose=True)
-            print("ensure：%s，重建 %d / 修复 %d / 保护式 %d，耗时 %.1fs"
-                  % (res["action"], len(res["rebuilt"]), len(res["repaired"]),
-                     len(res["protective"]), res["elapsed"]))
-        if args.append:
-            res = append(conn, fwd, verbose=True)
-            print("append：+%d 个日期点，跳过 %d 天（> panelMax-horizon），耗时 %.1fs"
-                  % (res["appended"], len(res["skipped"]), res["elapsed"]))
-    except CacheIncomplete as exc:
-        print("！！ %s" % exc, file=sys.stderr)
-        return exc.exit_code
+        if args.info:
+            s = summary()
+            print(json.dumps(s, ensure_ascii=False, indent=2))
+            return 0
+        if args.reconcile:
+            info = reconcile_with_eval()
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return 0
+        if not (args.build or args.append):
+            ap.print_help()
+            return 0
+
+        prm = {"horizon": args.horizon, "entry": args.entry,
+               "minStocks": args.min_stocks, "nGroups": args.groups}
+        conn = sqlite3.connect(args.db, timeout=120)
+        try:
+            fwd = _load_bundle(conn, prm)
+            if args.build:
+                res = ensure(conn, fwd, prm, verbose=True)
+                print("ensure：%s，重建 %d / 修复 %d / 保护式 %d，耗时 %.1fs"
+                      % (res["action"], len(res["rebuilt"]), len(res["repaired"]),
+                         len(res["protective"]), res["elapsed"]))
+            if args.append:
+                res = append(conn, fwd, verbose=True)
+                print("append：+%d 个日期点，跳过 %d 天（> panelMax-horizon），耗时 %.1fs"
+                      % (res["appended"], len(res["skipped"]), res["elapsed"]))
+        except CacheIncomplete as exc:
+            print("！！ %s" % exc, file=sys.stderr)
+            return exc.exit_code
+        finally:
+            conn.close()
+        return 0
     finally:
-        conn.close()
-    return 0
+        io_bindings.unbind(tok)
 
 
 if __name__ == "__main__":

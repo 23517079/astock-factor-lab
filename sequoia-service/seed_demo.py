@@ -24,6 +24,14 @@ from datetime import date, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "data", "sequoia_v2.db")
+
+# 写生产声明（供 tests/isolation_scan.py 默认拒绝校验）。
+__WRITE_PROD__ = (
+    ("main", "DB",
+     "演示数据脚本：DROP 后重建 stock_daily/symbol_meta 再灌合成 K 线，它的用途就是"
+     "给生产库造本地联调数据，隔离后演示库与页面读的库不是同一个、联调不成立；"
+     "本脚本无 --db 形参、不在 pipeline 调用图内，按设计写生产（脚本顶部已警告会覆盖行情表）"),
+)
 random.seed(20261113)
 
 # 新浪取不到时的兜底：200 只确定存在的 A 股（代码, 名称）
@@ -116,7 +124,14 @@ def fetch_real_list(need):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=200)
+    ap.add_argument("--yes", action="store_true",
+                    help="确认直接重建生产 stock_daily（非交互环境必须显式给）")
     args = ap.parse_args()
+
+    # T13 P2：本脚本会 DROP TABLE stock_daily 再灌演示数据，必须防呆。
+    import io_bindings
+    if not io_bindings.confirm_prod_write([DB], prog="seed_demo.py", yes=args.yes):
+        raise SystemExit(2)
 
     codes = fetch_real_list(args.n)
     src = "新浪全市场清单"

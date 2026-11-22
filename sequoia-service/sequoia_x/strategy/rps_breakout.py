@@ -5,6 +5,14 @@ from sequoia_x.core.logger import get_logger
 
 logger = get_logger(__name__)
 
+# 写生产声明（供 sequoia-service/tests/isolation_scan.py 默认拒绝校验）。
+__WRITE_PROD__ = (
+    ("run", "self.engine.db_path",
+     "只读路径：本条 SELECT symbol/date/close/high，全函数无任何 INSERT/UPDATE，"
+     "写能力纯属 sqlite3.connect 的静态误报；库路径由注入的 DataEngine 提供、无 --db 形参，"
+     "属只读路径，不可隔离也不需要隔离"),
+)
+
 
 class RpsBreakoutStrategy(BaseStrategy):
     """RPS 极强动量突破策略"""
