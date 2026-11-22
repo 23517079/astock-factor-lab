@@ -121,8 +121,8 @@ MODE_LEGACY = "legacy"
 WF_WEIGHT_MODE = "t_half"
 WF_WEIGHT_EQUAL = "equal"
 
-# ── 价格口径修复的 known limitations（§8.2.4 / §8.9 第 10 项）──
-# 两条不判废、不掩盖，必须显式进产物顶层 notCovered。逐字采用文档文案，
+# ── 价格口径修复的 known limitations（§8.2.4 / §8.9 第 10 项 / §2.5 V2.5-4）──
+# 三条不判废、不掩盖，必须显式进产物顶层 notCovered。逐字采用文档文案，
 # 标明量级与「只影响除息日 / 参考系已证伪」。拿不到时必须明写（沿用 settlement 纪律）。
 PRICE_CALIBER_NOT_COVERED: List[str] = [
     "除息日口径差异：baostock hfq 在除息日采用官方 backAdjustFactor"
@@ -134,6 +134,12 @@ PRICE_CALIBER_NOT_COVERED: List[str] = [
     "判据 1 已证 baostock 使用官方因子，自建公式改用标准除权式 (P−cash)/(1+s) 后"
     "台阶级误差从 2.4% 降至 0.077%，原超差来自自建参考系公式错误，"
     "非 baostock 数据问题。",
+    # §2.5 V2.5-4（R4 收口新增）：turnover 从 qfq 派生估算值改为 baostock 真实成交额，
+    # 数值近翻倍（600066 2021-01-04 比值 0.549≈qfq/hfq 价 0.543），成交额类因子
+    # （turn20/amihud20/turn_cv20）数值与横截面排名已变更、旧值不可比。
+    "turnover 语义变更：价格口径修复中 turnover 列由 qfq 派生的估算成交额"
+    "改为 baostock 真实成交额（数值近翻倍，实测旧/新比值≈0.55 与 qfq/hfq 价比值一致）；"
+    "成交额类因子（turn20/amihud20/turn_cv20）的数值与横截面排名已变更、旧值不可比。",
 ]
 
 

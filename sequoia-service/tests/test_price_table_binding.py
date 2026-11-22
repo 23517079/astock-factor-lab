@@ -273,10 +273,10 @@ def case_legacy_plan() -> None:
 
 
 def case_not_covered() -> None:
-    print("\n[NC] §8.9 第 10 项：价格口径两条 limitation 进产物 notCovered")
+    print("\n[NC] §8.9 第 10 项 + §2.5 V2.5-4：价格口径三条 limitation 进产物 notCovered")
     nc = FS.PRICE_CALIBER_NOT_COVERED
-    ok("NC1 恰好两条（§8.2.4 的除息日差异 + 送转票参考系）", len(nc) == 2,
-       "条数=%d" % len(nc))
+    ok("NC1 恰好三条（§8.2.4 除息日差异 + 送转参考系 + §2.5 V2.5-4 turnover 语义变更）",
+       len(nc) == 3, "条数=%d" % len(nc))
     joined = "\n".join(nc)
     ok("NC2 除息日那条带真实量级（67/185、1.43pp、非除息日 0/58784、仅除息日当日）",
        all(tok in joined for tok in ("67/185", "1.43pp", "0/58784", "除息日当日")))
@@ -284,6 +284,9 @@ def case_not_covered() -> None:
        all(tok in joined for tok in ("12/12", "2.4%", "0.077%", "非 baostock 数据问题")))
     ok("NC4 点名 300750（team-lead 要求小样本含此票，limitation 也对齐）",
        "300750" in joined)
+    ok("NC6 turnover 语义条目写明真实成交额/近翻倍/因子排名变更/旧值不可比（V2.5-4）",
+       all(tok in joined for tok in ("turnover 语义变更", "真实成交额", "近翻倍",
+                                     "amihud20", "旧值不可比")))
     # 顶层 payload 真的引用了常量（AST：payload dict 里有 "notCovered": ...PRICE_CALIBER...）
     fs_src = open(os.path.join(HERE, "factor_score.py"), encoding="utf-8",
                   errors="replace").read()

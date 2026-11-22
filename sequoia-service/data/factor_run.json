@@ -1,5 +1,42 @@
 {
-  "running": null,
+  "running": {
+    "runId": "20261122T162910",
+    "startedAt": "2026-11-22T16:29:10",
+    "phase": "export",
+    "targetDates": [],
+    "trigger": "manual",
+    "pid": 90612,
+    "db": "D:\\program\\投资记录\\sequoia-service\\data\\sequoia_v2.db",
+    "config": {
+      "horizon": 5,
+      "entry": "s1_open",
+      "minStocks": 100,
+      "nwLag": 4,
+      "nGroups": 10,
+      "rollStep": 20,
+      "rollSelectWindow": 120,
+      "warmupBars": 300,
+      "minSymbolsPerDay": 1200,
+      "maxDays": 30,
+      "commitEvery": 20000,
+      "factorTime": "16:10",
+      "top": 10,
+      "weight": "equal",
+      "outcomeHorizons": [
+        1,
+        3,
+        5,
+        10
+      ],
+      "outcomeMinSamples": 30,
+      "outcomeUnableLimit": 0.5,
+      "outcomeDeadband": 0.0,
+      "roundTripBps": 31.2,
+      "settleOnly": false,
+      "showStats": false
+    },
+    "lagDays": 0
+  },
   "runId": "20261119T185309",
   "startedAt": "2026-11-19T18:53:09",
   "finishedAt": "2026-11-19T19:05:47",
