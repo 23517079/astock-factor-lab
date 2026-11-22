@@ -36,7 +36,7 @@
 写入语义
 --------
 `INSERT OR REPLACE INTO factor_panel(date, symbol, factor, value)`，
-唯一键 `(date, symbol, factor)`（生产库上由 `ux_factor_panel_new` 保证）。
+唯一键 `(date, symbol, factor)`（生产库上由 `ux_factor_panel` 保证；2026-11-22 规范索引名，不带 _new 后缀）。
 **天然幂等**：同一批日期跑两次，第二次全是覆盖写原名，行数不变。
 
 用法
