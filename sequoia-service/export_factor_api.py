@@ -32,6 +32,27 @@ DB = "data/sequoia_v2.db"
 EVAL = "data/factor_eval.json"
 SEG = "data/segment_ic.json"
 OUT = "data/factor_api.json"
+REBUILD_INFO = "panel_rebuild.json"
+
+# ── dupRows 判据（性能修复 2026-11-22）────────────────────────────
+# 原判据对 factor_panel 1.57 亿行做全表
+#   SELECT COUNT(*) FROM (SELECT date,symbol,factor FROM factor_panel
+#                         GROUP BY 1,2,3 HAVING COUNT(*)>1)
+# 生产表只有 idx_factor_date(factor,date)，没有覆盖 (date,symbol,factor) 的索引，
+# 全表 GROUP BY 建临时 B 树实测 >100s（单跑 export 9'47"、pipeline 卡 26 分钟）。
+#
+# 新判据 = 按 (factor,date) 索引**分块采样精确判重**：
+#   * 遍历全部 factor（DISTINCT factor，命中 idx_factor_date 前缀）；
+#   * 每个 factor 取最近 DUP_SAMPLE_DATES 个交易日（增量写入只落在近期）；
+#   * 每个 (factor,date) 分区内做精确 GROUP BY symbol HAVING COUNT(*)>1，求和。
+# 强度：被采样分区内是**精确**判重（不是抽样行）；覆盖面是**采样**（最近 N 天 × 全因子）。
+# 边界：更早的历史日期不扫描——那部分依赖 rebuild_panel.py 写入期的
+#   UNIQUE(date,symbol,factor) + n_dup=0 校验，以及 panel_incr 的 INSERT OR REPLACE。
+#   生产表当前已丢失该 UNIQUE 索引（仅剩 idx_factor_date），故历史区间的重复不会被
+#   本判据发现——这是**已知边界**，已在 caveats 披露，不谎称全表精确。
+# 可证伪：往任一最近日期的 (factor,symbol) 注入重复行 → dupRows>0；
+#   见 tests/test_export_dup_detection.py 的必红/必绿元测试。
+DUP_SAMPLE_DATES = 8
 
 
 def num(v):
@@ -59,6 +80,58 @@ def verdict_of(f: Dict[str, Any]) -> tuple[str, str]:
     return "仅统计显著", "IC 稳定但分组收益不单调，可能是非线性的，也可能只是噪声"
 
 
+def _rebuild_meta(db_path: Optional[str]) -> Dict[str, Any]:
+    """读与 db 同目录的 panel_rebuild.json；路径不一致/缺失时返回 {}。
+
+    返回 {} 表示「不可信」，调用方必须回退到真实 COUNT(DISTINCT ...)，
+    绝不因为 meta 缺失就给出一个猜测值。
+    """
+    if not db_path:
+        return {}
+    meta_path = os.path.join(os.path.dirname(os.path.abspath(db_path)), REBUILD_INFO)
+    if not os.path.exists(meta_path):
+        return {}
+    try:
+        with open(meta_path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    # meta 必须指向本库，防止拿 A 库的 meta 去套 B 库（隔离库演练会踩到）。
+    meta_db = meta.get("db")
+    if meta_db and os.path.abspath(str(meta_db)) != os.path.abspath(db_path):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def sampled_dup_rows(conn: sqlite3.Connection,
+                     factors: Optional[List[str]] = None,
+                     sample_dates: int = DUP_SAMPLE_DATES) -> int:
+    """分块采样判重：全因子 × 最近 sample_dates 个交易日，逐分区精确判重。
+
+    Args:
+        conn: 已打开的SQLite连接（调用方复用，不在这里关闭）。
+        factors: 因子名列表；None 时内部 DISTINCT factor 取全量。
+        sample_dates: 每个因子取最近多少个交易日。
+
+    Returns:
+        被采样分区里 (date,symbol) 重复的分组数（>=0）。0 表示采样范围内无重复，
+        **不等于全库无重复**——边界见模块顶部 DUP_SAMPLE_DATES 注释。
+    """
+    if factors is None:
+        factors = [r[0] for r in conn.execute("SELECT DISTINCT factor FROM factor_panel")]
+    dup = 0
+    for factor in factors:
+        dates = [r[0] for r in conn.execute(
+            "SELECT DISTINCT date FROM factor_panel WHERE factor = ? "
+            "ORDER BY date DESC LIMIT ?", (factor, int(sample_dates)))]
+        for date in dates:
+            dup += conn.execute(
+                "SELECT COUNT(*) FROM (SELECT symbol FROM factor_panel "
+                "WHERE factor = ? AND date = ? "
+                "GROUP BY symbol HAVING COUNT(*) > 1)", (factor, date)).fetchone()[0]
+    return int(dup)
+
+
 def panel_stats(db: Optional[str] = None,
                 conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
     """面板/行情库的规模统计（页面「样本量」与 caveats 用）。
@@ -78,26 +151,43 @@ def panel_stats(db: Optional[str] = None,
     out: Dict[str, Any] = {}
     try:
         out["panelRows"] = conn.execute("SELECT COUNT(*) FROM factor_panel").fetchone()[0]
-        out["panelSymbols"] = conn.execute(
-            "SELECT COUNT(DISTINCT symbol) FROM factor_panel").fetchone()[0]
-        out["panelFactors"] = conn.execute(
-            "SELECT COUNT(DISTINCT factor) FROM factor_panel").fetchone()[0]
+        factors = [r[0] for r in conn.execute(
+            "SELECT DISTINCT factor FROM factor_panel")]
+        out["panelFactors"] = len(factors)
         out["universe"] = conn.execute(
             "SELECT COUNT(DISTINCT symbol) FROM stock_daily").fetchone()[0]
-        # 样本交易日必须按面板自身的日期范围算：
-        # 行情库里有几只票回溯到了 2020 年，用 stock_daily 的 DISTINCT date 会得出
-        # 1566 天（6.4 年），而面板实际只有 353 天，会让人严重高估样本质量。
-        out["tradeDays"] = conn.execute(
-            "SELECT COUNT(DISTINCT date) FROM factor_panel").fetchone()[0]
+
+        # panelSymbols / tradeDays：原为 factor_panel 上两次全表 COUNT(DISTINCT)
+        # （实测 55s + 22s）。改用 rebuild 登记值，但必须过两道一致性门：
+        #   ① meta.db 指向本库（_rebuild_meta 内校验）；
+        #   ② 当前 COUNT(*) == meta.rows —— 增量写入只追加 (date,symbol,factor)，
+        #      一旦有新日期/新标的进来行数必变，此时 meta 已过期 → 回退真实 DISTINCT，
+        #      不会「meta 说 5030 但库实际变了却不发现」。
+        meta = _rebuild_meta(db)
+        if (meta.get("rows") == out["panelRows"]
+                and isinstance(meta.get("symbols"), int)
+                and isinstance(meta.get("dates"), int)):
+            out["panelSymbols"] = meta["symbols"]
+            out["tradeDays"] = meta["dates"]
+            out["panelStatsSource"] = "rebuild_meta"
+        else:
+            out["panelSymbols"] = conn.execute(
+                "SELECT COUNT(DISTINCT symbol) FROM factor_panel").fetchone()[0]
+            # 样本交易日必须按面板自身的日期范围算：行情库里有几只票回溯到 2020 年，
+            # 用 stock_daily 的 DISTINCT date 会严重高估样本质量。
+            out["tradeDays"] = conn.execute(
+                "SELECT COUNT(DISTINCT date) FROM factor_panel").fetchone()[0]
+            out["panelStatsSource"] = "live_count"
+
         out["dateMin"], out["dateMax"] = conn.execute(
             "SELECT MIN(date), MAX(date) FROM factor_panel").fetchone()
         out["stockDays"] = conn.execute(
             "SELECT COUNT(DISTINCT date) FROM stock_daily").fetchone()[0]
         out["stockMin"], out["stockMax"] = conn.execute(
             "SELECT MIN(date), MAX(date) FROM stock_daily").fetchone()
-        out["dupRows"] = conn.execute(
-            "SELECT COUNT(*) FROM (SELECT date,symbol,factor FROM factor_panel "
-            "GROUP BY 1,2,3 HAVING COUNT(*)>1)").fetchone()[0]
+        # dupRows：分块采样精确判重（强度/边界见模块顶部注释），不再全表 GROUP BY。
+        out["dupRows"] = sampled_dup_rows(conn, factors=factors)
+        out["dupRowsScope"] = "sampled_last_%dd_all_factors" % DUP_SAMPLE_DATES
     finally:
         if own:
             conn.close()
@@ -345,6 +435,10 @@ def export(db: Optional[str] = DB, eval_path: str = EVAL, seg_path: str = SEG,
             "turn20 / amihud20 / turn_cv20 的成交额是 成交量×(高+低+收)/3 的估算值，非交易所真值",
             "dist_high250 / dist_low250 在数据不足 250 日时退化为「上市以来」口径，存在口径混用",
             "行业与市值中性化尚未做",
+            # dupRows 判据强度披露：不是全表精确判重，避免下游误读为「全库零重复」。
+            "重复行 dupRows 为最近 %d 个交易日 × 全因子的分区精确判重（%s）；"
+            "更早历史依赖写入期唯一性校验，非全表逐行扫描"
+            % (DUP_SAMPLE_DATES, ps.get("dupRowsScope", "sampled")),
         ],
     }
 
