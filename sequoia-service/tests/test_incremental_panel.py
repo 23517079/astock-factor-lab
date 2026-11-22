@@ -89,11 +89,13 @@ RAW_STOCK_DAILY_DDL = (
     "CREATE TABLE stock_daily (symbol TEXT, date TEXT, open REAL, high REAL, "
     "low REAL, close REAL, volume REAL, turnover REAL)"
 )
+# 索引名与 rebuild_panel.py 的 CANONICAL_INDEXES / 生产库 DDL 对齐（规范名，不带 _new）。
+# _new 后缀会因 SQLite 索引名库级全局 + RENAME 不改索引名而在下一轮重建静默丢唯一约束。
 FACTOR_PANEL_DDL = [
     "CREATE TABLE factor_panel (date TEXT, symbol TEXT, factor TEXT, value REAL)",
     "CREATE INDEX idx_factor_date ON factor_panel(factor, date)",
-    "CREATE INDEX ix_factor_panel_new ON factor_panel(factor, date)",
-    "CREATE UNIQUE INDEX ux_factor_panel_new ON factor_panel(date, symbol, factor)",
+    "CREATE INDEX ix_factor_panel ON factor_panel(factor, date)",
+    "CREATE UNIQUE INDEX ux_factor_panel ON factor_panel(date, symbol, factor)",
 ]
 INSERT_PANEL = ("INSERT OR REPLACE INTO factor_panel(date, symbol, factor, value) "
                 "VALUES(?,?,?,?)")
@@ -1013,8 +1015,8 @@ def main() -> int:
            "%s vs %s" % (idx_after, idx_before))
         got = {n: (u, c) for _s, n, u, c in idx_after}
         want = {"idx_factor_date": (0, ("factor", "date")),
-                "ix_factor_panel_new": (0, ("factor", "date")),
-                "ux_factor_panel_new": (1, ("date", "symbol", "factor"))}
+                "ix_factor_panel": (0, ("factor", "date")),
+                "ux_factor_panel": (1, ("date", "symbol", "factor"))}
         ok("三个索引的名称 / unique 标志 / 列序完全正确", got == want,
            "%s vs %s" % (got, want))
         if os.path.isfile(PROD_DB):

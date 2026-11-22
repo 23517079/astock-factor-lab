@@ -68,6 +68,68 @@ UNIQUE_SQL = ("CREATE UNIQUE INDEX IF NOT EXISTS ux_%s ON %s(date, symbol, facto
 QUERY_SQL = ("CREATE INDEX IF NOT EXISTS ix_%s ON %s(factor, date)"
              % (NEW_TABLE, NEW_TABLE))
 
+# ── 替换后 factor_panel 上的三个规范索引（名字 / unique / 列序）────────────
+# 为什么必须是规范名（不带 _new）：SQLite 的索引名是**库级全局**，
+# `ALTER TABLE ... RENAME` **不改索引名**。若沿用 ux_factor_panel_new，
+# 上一轮 rename 后旧表占着这个名字，下一轮 `CREATE INDEX IF NOT EXISTS`
+# 就静默 no-op（唯一约束建不到新表上），DROP 旧表时唯一索引被连带删除 ——
+# 每轮重建都会复发「唯一约束丢失」。改规范名 + 替换后 DROP 所有遗留名根治。
+# 与 tests/test_incremental_panel.py 的 want / tests/synth_env.py 对齐。
+CANONICAL_INDEXES = (
+    ("ux_factor_panel", 1, ("date", "symbol", "factor")),
+    ("ix_factor_panel", 0, ("factor", "date")),
+    ("idx_factor_date", 0, ("factor", "date")),
+)
+# 替换段必须清掉的遗留名（中间名 _new + 旧规范名，避免占位冲突、保证幂等）
+LEGACY_INDEX_NAMES = (
+    "ux_factor_panel_new", "ix_factor_panel_new",
+    "ux_factor_panel", "ix_factor_panel", "idx_factor_date",
+)
+
+
+def index_signature(conn: sqlite3.Connection, table: str = OLD_TABLE) -> set:
+    """返回表上索引的 {(name, unique, cols_lower)} 签名集合（fail-closed 用）。
+
+    列序不 sort：ux 的 (date, symbol, factor) 顺序是唯一键语义的一部分。
+    """
+    out = set()
+    for _seq, name, unique, *_rest in conn.execute("PRAGMA index_list(%s)" % table):
+        cols = tuple(str(r[2]).lower()
+                     for r in conn.execute("PRAGMA index_info(%s)" % name))
+        out.add((str(name), int(unique), cols))
+    return out
+
+
+def rebuild_canonical_indexes(conn: sqlite3.Connection,
+                              table: str = OLD_TABLE) -> None:
+    """RENAME 之后调用：DROP 所有遗留名（含 _new），按规范名重建三个索引。
+
+    全部用裸 `CREATE`（不加 IF NOT EXISTS）：先 DROP 再 CREATE，任何一步漏建
+    都不会被 IF NOT EXISTS 掩盖，交给 `indexes_satisfy()` fail-closed 抓。
+    """
+    for name in LEGACY_INDEX_NAMES:
+        conn.execute("DROP INDEX IF EXISTS %s" % name)
+    for name, unique, cols in CANONICAL_INDEXES:
+        kind = "UNIQUE INDEX" if unique else "INDEX"
+        conn.execute("CREATE %s %s ON %s(%s)"
+                     % (kind, name, table, ", ".join(cols)))
+
+
+def indexes_satisfy(sig: set) -> bool:
+    """fail-closed 判据：三个规范索引齐全（名/unique/列序）且无 _new 遗留名。
+
+    用超集判断（`want <= got`）而非相等：允许将来新增其它索引，但绝不容忍
+    缺 ux/ix/idx 或残留带 _new 的旧名（后者正是复发的根源）。
+    """
+    want = {(n, int(u), tuple(c)) for n, u, c in CANONICAL_INDEXES}
+    if not want.issubset(sig):
+        return False
+    if any(name in ("ux_factor_panel_new", "ix_factor_panel_new")
+           for name, _u, _c in sig):
+        return False
+    return True
+
+
 # 重建期间一次提交的行数。太大占 WAL，太小 fsync 次数多；5 万行折中。
 COMMIT_EVERY = 50_000
 
@@ -271,10 +333,21 @@ def main() -> int:
         else:
             conn.execute("DROP TABLE %s" % OLD_TABLE)
         conn.execute("ALTER TABLE %s RENAME TO %s" % (NEW_TABLE, OLD_TABLE))
-        # 索引名跟着表改名不变，但旧表若存在会占用同名索引，这里重建一次保证可用
-        conn.execute("DROP INDEX IF EXISTS idx_factor_date")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_factor_date ON %s(factor, date)" % OLD_TABLE)
+        # 索引名跟着表改名不变 —— 新表上带 _new 后缀的索引不会自动改规范名。
+        # 必须 DROP 所有遗留名后按规范名重建三个，否则下一轮重建会因名字占用
+        # 而静默丢唯一约束（见 CANONICAL_INDEXES 注释）。
+        rebuild_canonical_indexes(conn)
         conn.commit()
+        # fail-closed：三个规范索引缺任何一个 → 不登记 rebuildId（factor_ts 因此
+        # 不会误以为面板已换），直接 return 1。表已替换但索引不全，宁可报警。
+        sig = index_signature(conn)
+        if not indexes_satisfy(sig):
+            print("！！ 替换后索引校验失败：%s（需含 %s 且无 _new 遗留）；"
+                  "不登记 rebuildId" % (sorted(sig), sorted(CANONICAL_INDEXES)), flush=True)
+            conn.close()
+            return 1
+        print("      索引已按规范名重建并校验：%s" % sorted(name for name, _u, _c in sig),
+              flush=True)
 
         # 替换成功之后才登记：`factor_ts` 失效矩阵第 2 条据此判断「面板被换过」
         info = write_rebuild_info(rows=int(n_new), dates=int(days), symbols=int(syms),
