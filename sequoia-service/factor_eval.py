@@ -268,7 +268,7 @@ def load_price_wide(conn: sqlite3.Connection, column: str,
     if column not in allowed:
         raise ValueError("load_price_wide 只支持 %s，收到 %r" % (allowed, column))
 
-    sql = "SELECT symbol, date, %s FROM stock_daily" % column
+    sql = "SELECT symbol, date, %s FROM stock_daily_adj" % column
     params: list[Any] = []
     if symbols is not None:
         symbol_list = list(symbols)

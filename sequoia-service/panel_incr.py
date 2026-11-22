@@ -103,7 +103,7 @@ def data_through(conn: sqlite3.Connection) -> Optional[str]:
 def trading_dates_between(conn: sqlite3.Connection, after: Optional[str],
                           through: str) -> List[str]:
     """行情库里 (after, through] 之间的交易日（升序）。"""
-    sql = "SELECT DISTINCT date FROM stock_daily WHERE date <= ?"
+    sql = "SELECT DISTINCT date FROM stock_daily_adj WHERE date <= ?"
     params: List[Any] = [through]
     if after:
         sql += " AND date > ?"
@@ -116,7 +116,7 @@ def symbols_per_date(conn: sqlite3.Connection, dates: Sequence[str]) -> Dict[str
     """每个交易日行情库里有几只有效数据（用于剔残日）。"""
     if not dates:
         return {}
-    sql = ("SELECT date, COUNT(DISTINCT symbol) FROM stock_daily "
+    sql = ("SELECT date, COUNT(DISTINCT symbol) FROM stock_daily_adj "
            "WHERE date IN (%s) GROUP BY date" % ",".join("?" * len(dates)))
     return {r[0]: int(r[1]) for r in conn.execute(sql, list(dates))}
 
@@ -143,7 +143,7 @@ def plan(conn: sqlite3.Connection, today: Optional[str] = None,
     t0 = time.time()
     through_panel = data_through(conn)
 
-    sql = "SELECT MAX(date) FROM stock_daily"
+    sql = "SELECT MAX(date) FROM stock_daily_adj"
     params: List[Any] = []
     if today:
         sql += " WHERE date <= ?"
@@ -216,7 +216,7 @@ def calc_window(conn: sqlite3.Connection, first_target: str, end: str,
     日期不够（新股/数据起点太近）时返回行情库的最早日期，即退化为读全历史。
     """
     dates = [r[0] for r in conn.execute(
-        "SELECT DISTINCT date FROM stock_daily WHERE date <= ? ORDER BY date ASC",
+        "SELECT DISTINCT date FROM stock_daily_adj WHERE date <= ? ORDER BY date ASC",
         (end,))]
     if not dates:
         return first_target

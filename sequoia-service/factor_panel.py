@@ -83,7 +83,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
 def list_symbols(conn: sqlite3.Connection, start: str | None = None,
                  end: str | None = None) -> list[str]:
     """从 stock_daily 取有行情的股票代码（按代码升序，保证 --limit 可复现）。"""
-    sql = "SELECT DISTINCT symbol FROM stock_daily WHERE 1=1"
+    sql = "SELECT DISTINCT symbol FROM stock_daily_adj WHERE 1=1"
     params: list[Any] = []
     if start:
         sql += " AND date >= ?"
@@ -125,7 +125,7 @@ def load_ohlcv(conn: sqlite3.Connection, symbol: str, end: str | None = None,
         DataFrame，列固定为 date/open/high/low/close/volume/turnover，按 date 升序。
     """
     sql = ("SELECT date, open, high, low, close, volume, turnover "
-           "FROM stock_daily WHERE symbol = ?")
+           "FROM stock_daily_adj WHERE symbol = ?")
     params: list[Any] = [symbol]
     if end:
         sql += " AND date <= ?"

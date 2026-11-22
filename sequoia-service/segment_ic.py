@@ -61,7 +61,7 @@ DB = "data/sequoia_v2.db"
 
 
 def load_segment_symbols(conn: sqlite3.Connection) -> Dict[str, List[str]]:
-    allx = [r[0] for r in conn.execute("SELECT DISTINCT symbol FROM stock_daily ORDER BY symbol")]
+    allx = [r[0] for r in conn.execute("SELECT DISTINCT symbol FROM stock_daily_adj ORDER BY symbol")]
     return {
         name: [s for s in allx if any(s.startswith(p) for p in prefixes)]
         for name, prefixes in SEGMENTS.items()

@@ -211,7 +211,7 @@ def case_gate_current_state() -> Tuple[bool, List[Dict[str, Any]]]:
     return passed, findings
 
 
-def case_meta_tests(real_sources: Dict[str, str]) -> None:
+def case_meta_tests(real_sources: Dict[str, str], expect_green: bool = False) -> None:
     print("\n[M] 必红必绿元测试（同一套 scan，内存副本，不改生产源码）")
 
     # M2：把真实源码里所有裸表名换成 stock_daily_adj → 门禁应绿。
@@ -241,10 +241,31 @@ def case_meta_tests(real_sources: Dict[str, str]) -> None:
        (not red_ok) and canary_hit,
        "违规=%d 命中注入=%s" % (len(red_findings), canary_hit))
 
-    # M3：反向守卫——确认注入前后确实不同，且真源码当前是红的（M1/M2 不是恒真摆设）。
-    ok("M3 元测试：真源码当前门禁 RED（证明 M1 的『红』来自真实违规，不是恒红）",
-       (not scan_all(real_sources)[0]) and (injected[target] != fixed.get(target, "")),
-       "真源码违规=%d" % len(scan_all(real_sources)[1]))
+    # M3：反向守卫（客观、与运行模式无关）——证明门禁对【真实源码】本身有判别力，
+    #   而不是只在内存副本 (fixed/injected) 上有牙齿。
+    #   ⚠️ 旧版 M3 写死「真源码当前 RED」，切表后真源码变 GREEN 就必然 fail —— 那是
+    #   门禁脚本的模式盲区，不是切表遗漏。元测试是脚本自检，结果不能随运行模式翻转；
+    #   模式相关的只有【业务状态 RED/GREEN】与【--expect-green 退出码】。
+    #   新 M3 的客观断言（两种模式都成立，且比旧版更强）：
+    #     ① 9 个计算模块真实源码全部加载（排除扫空/扫错文件造成假绿）；
+    #     ② 往【真实源码】注入一处裸表 canary，违规数必须恰好 +1 且门禁判红
+    #        —— 证明 guard 对真源码有牙齿，真源码当前是 GREEN 还是 RED 都不影响该结论。
+    loaded_ok = all(m in real_sources for m in COMPUTE_MODULES)
+    real_passed, real_findings = scan_all(real_sources)
+    real_injected = dict(real_sources)
+    real_canary_target = "factor_eval.py"
+    real_injected[real_canary_target] = (
+        real_injected.get(real_canary_target, "") + inject_sql)
+    inj_passed, inj_findings = scan_all(real_injected)
+    teeth_ok = ((not inj_passed)
+                and (len(inj_findings) == len(real_findings) + 1)
+                and (real_injected[real_canary_target]
+                     != real_sources.get(real_canary_target, "")))
+    ok("M3 元测试：门禁对真实源码有判别力（9模块全加载 + 注入canary违规+1且判红）",
+       loaded_ok and teeth_ok,
+       "模式=%s 真源码违规=%d 注入后违规=%d 全加载=%s"
+       % ("expect_green" if expect_green else "默认",
+          len(real_findings), len(inj_findings), loaded_ok))
 
 
 def case_whitelist_explicit() -> None:
