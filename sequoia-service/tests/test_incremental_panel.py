@@ -73,12 +73,21 @@ def ok(name, cond, extra=""):
 
 
 # ────────────────────────────────────────────────────────────
-# 造临时库：schema 与生产库 factor_panel / stock_daily 完全一致
+# 造临时库：schema 与生产库 factor_panel / stock_daily_adj（计算价表）一致
+# 切表（f952cc2）后 factor_panel.list_symbols/load_ohlcv 与 panel_incr 的
+# 交易日历/选股都读 stock_daily_adj —— fixture 必须建同名表，否则 load_ohlcv 找不到表。
 # ────────────────────────────────────────────────────────────
 STOCK_DAILY_DDL = (
-    "CREATE TABLE stock_daily (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, "
+    "CREATE TABLE stock_daily_adj (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, "
     "date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, "
     "turnover REAL, UNIQUE(symbol,date))"
+)
+# 生产库是两表并存：stock_daily(raw) 供 freshness/expert 统计交易日历与 universe，
+# stock_daily_adj(hfq) 供因子计算价。A4a/A4c 编排会跑 freshness + export，
+# 它们仍读 raw stock_daily —— fixture 必须也建这张表，否则导出报 no such table。
+RAW_STOCK_DAILY_DDL = (
+    "CREATE TABLE stock_daily (symbol TEXT, date TEXT, open REAL, high REAL, "
+    "low REAL, close REAL, volume REAL, turnover REAL)"
 )
 FACTOR_PANEL_DDL = [
     "CREATE TABLE factor_panel (date TEXT, symbol TEXT, factor TEXT, value REAL)",
@@ -125,7 +134,8 @@ def make_db(path: str, n_symbols: int = N_SYMBOLS, n_dates: int = N_DATES,
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA journal_mode=WAL")     # 边写边读，多进程 worker 不会被写事务挡住
     conn.execute(STOCK_DAILY_DDL)
-    conn.execute("CREATE INDEX idx_symbol_date ON stock_daily(symbol, date)")
+    conn.execute(RAW_STOCK_DAILY_DDL)           # raw 表：freshness/export 的交易日历/universe 统计
+    conn.execute("CREATE INDEX idx_symbol_date ON stock_daily_adj(symbol, date)")
     for sql in FACTOR_PANEL_DDL:
         conn.execute(sql)
 
@@ -142,7 +152,11 @@ def make_db(path: str, n_symbols: int = N_SYMBOLS, n_dates: int = N_DATES,
             turnover = vol * close
             rows.append((s, dt, open_, high, low, close, vol, turnover))
     conn.executemany(
-        "INSERT OR IGNORE INTO stock_daily(symbol,date,open,high,low,close,volume,turnover) "
+        "INSERT OR IGNORE INTO stock_daily_adj(symbol,date,open,high,low,close,volume,turnover) "
+        "VALUES(?,?,?,?,?,?,?,?)", rows)
+    # raw 表灌同样的 OHLCV（这里合成数据 raw==adj，只为让 freshness/export 有交易日历）
+    conn.executemany(
+        "INSERT INTO stock_daily(symbol,date,open,high,low,close,volume,turnover) "
         "VALUES(?,?,?,?,?,?,?,?)", rows)
     conn.commit()
     return conn, symbols, dates
@@ -821,10 +835,10 @@ def case_a4_partial(tmp: str) -> None:
 
 
 # ────────────────────────────────────────────────────────────
-# A4b：生产规模实测（真实 K 线 × 全部 5030 只）
+# A4b：生产规模实测（计算价表 stock_daily_adj 的真实 K 线 × 全部 5030 只）
 # ────────────────────────────────────────────────────────────
 def case_a4_prod(tmp: str) -> None:
-    print("\n[A4b] 生产规模实测（真实 K 线，全部标的 × 24 因子 × 5 个交易日）")
+    print("\n[A4b] 生产规模实测（stock_daily_adj 真实 K 线，全部标的 × 24 因子 × 5 个交易日）")
     if os.environ.get("PANEL_INCR_SKIP_PROD"):
         print("      （PANEL_INCR_SKIP_PROD=1，跳过）")
         return
@@ -836,12 +850,12 @@ def case_a4_prod(tmp: str) -> None:
                           uri=True, timeout=180)
     try:
         all_syms = [r[0] for r in src.execute(
-            "SELECT DISTINCT symbol FROM stock_daily")]
+            "SELECT DISTINCT symbol FROM stock_daily_adj")]
         cal = [r[0] for r in src.execute(
-            "SELECT DISTINCT date FROM stock_daily ORDER BY date ASC")]
+            "SELECT DISTINCT date FROM stock_daily_adj ORDER BY date ASC")]
         w0 = cal[max(0, len(cal) - 340)]
         n_stock = src.execute(
-            "SELECT COUNT(*) FROM stock_daily WHERE date >= ?", (w0,)).fetchone()[0]
+            "SELECT COUNT(*) FROM stock_daily_adj WHERE date >= ?", (w0,)).fetchone()[0]
         print("      复制近 %d 个交易日 × %d 只 = %s 行 K 线到临时库…"
               % (len(cal) - cal.index(w0), len(all_syms), f"{n_stock:,}"))
 
@@ -851,7 +865,7 @@ def case_a4_prod(tmp: str) -> None:
         try:
             # 大批量灌数据时先不要 UNIQUE（逐行维护索引会慢好几倍），灌完再建
             dst.execute(
-                "CREATE TABLE stock_daily (symbol TEXT, date TEXT, open REAL, "
+                "CREATE TABLE stock_daily_adj (symbol TEXT, date TEXT, open REAL, "
                 "high REAL, low REAL, close REAL, volume REAL, turnover REAL)")
             for sql in FACTOR_PANEL_DDL:
                 dst.execute(sql)
@@ -860,20 +874,20 @@ def case_a4_prod(tmp: str) -> None:
             t0 = time.time()
             cur = src.execute(
                 "SELECT symbol,date,open,high,low,close,volume,turnover "
-                "FROM stock_daily WHERE date >= ?", (w0,))
+                "FROM stock_daily_adj WHERE date >= ?", (w0,))
             copied = 0
             while True:
                 chunk = cur.fetchmany(200_000)
                 if not chunk:
                     break
                 dst.executemany(
-                    "INSERT INTO stock_daily"
+                    "INSERT INTO stock_daily_adj"
                     "(symbol,date,open,high,low,close,volume,turnover) "
                     "VALUES(?,?,?,?,?,?,?,?)", chunk)
                 copied += len(chunk)
             dst.commit()
             t_idx = time.time()
-            dst.execute("CREATE UNIQUE INDEX ux_stock_daily ON stock_daily(symbol,date)")
+            dst.execute("CREATE UNIQUE INDEX ux_stock_daily ON stock_daily_adj(symbol,date)")
             dst.commit()
             print("      复制完成 %s 行，%.1fs（含建索引 %.1fs）"
                   % (f"{copied:,}", time.time() - t0, time.time() - t_idx))
