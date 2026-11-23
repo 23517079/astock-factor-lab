@@ -43,6 +43,25 @@
 
     # 旧表改名留证方案演示（只对隔离库；默认 dry-run）
     python rebuild_daily.py --db /tmp/iso.db --rename-legacy --execute
+
+    # 每日增量（生产：两表同源同批配对追加，raw + hfq 一次抓两份）
+    python rebuild_daily.py --incremental --db <db> --execute --yes
+
+增量模式（2026-11-22 切表后唯一的写价入口）
+------------------------------------------
+`bulk_backfill.py` 只有一条写入口：`INSERT OR REPLACE INTO stock_daily`，**完全不碰**
+`stock_daily_adj`。切表之后如果每日增量还走它，行情表天天前进、计算价表原地不动，
+`stock_daily_adj` 会越来越旧 —— 因子链锚在过期价格上却毫无报错。所以增量必须走本文件
+的 `--incremental`：`fetch_pair()` 一次拿 raw(adjustflag=3) + hfq(adjustflag=1) 两份
+同批 bar，`write_pair()` 配对写两表（金额列同一个真实成交额）。
+
+起点按**每只票**算：`MAX(MAX(stock_daily.date), MAX(stock_daily_adj.date)) + 1 天`
+（一条 GROUP BY 取出，不逐票查）。`start > 今天` 的票计 skipped。
+断点续传：progress 文件（`<db>.incr_progress.json`，按 runDate 分桶）+ `INSERT OR REPLACE`
+幂等，重跑不会重复写、也不会漏票。失败票逐条列出票号 + 原因，**绝不静默吞错**。
+
+生产写入需要两道显式令牌（与 `bulk_backfill.py` 同款）：`--execute` + `--yes`；
+全量重抓（会 DROP/rename 三张表）仍然**只准隔离库**，`assert_isolated_db` 原样保留。
 """
 from __future__ import annotations
 
@@ -53,6 +72,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from datetime import date as _date, datetime as _dt, timedelta as _td
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +95,12 @@ BS_HFQ_ADJUSTFLAG = "1"      # 后复权：计算价
 
 # 旧表留证的行数（§8.9 第 3 项验收，arch-equity 实测）。
 LEGACY_EXPECTED_ROWS = 6577120
+
+# ── 增量模式常量 ──
+# 每 N 票落一次 progress（`write_pair` 内每票已经 commit，比「每 N 票 commit」更细，
+# 中断最多丢 1 票；progress 是给人看 + 让重跑跳过已成的，故按 N 票落盘即可）。
+INCREMENTAL_COMMIT_EVERY = 20
+PROGRESS_SUFFIX = ".incr_progress.json"
 
 # 列定义：两表同列，adj 表多一个 adjFactor（仅审计）。
 # 金额列列名固定 `turnover`（与生产库/计算函数一致），值取 baostock 真实 amount。
@@ -164,6 +190,321 @@ def assert_isolated_db(db_path: str) -> str:
             "拒绝：--db=%s 落在生产 data/ 目录内（生产库=%s）。重抓全库属于 §8.9 第 11 步，"
             "本批只在隔离临时库跑小样本；不试图绕过 fail-closed。" % (db_path, PROD_DB))
     return ap
+
+
+def is_prod_db(db_path: str) -> bool:
+    """`db_path` 是否就是生产库（出厂 `data/sequoia_v2.db` 或落在生产 `data/` 内）。"""
+    if not db_path:
+        return False
+    ap = _abspath(db_path)
+    return ap == _abspath(PROD_DB) or os.path.dirname(ap) == _abspath(HERE_DATA)
+
+
+def resolve_incremental_target(db_path: str, *, execute: bool, yes: bool) -> str:
+    """增量模式的目标库判定（与 `assert_isolated_db` 物理分成两个函数）。
+
+    为什么单独一个函数，而不是给 `assert_isolated_db` 加分支
+    ------------------------------------------------------
+    `assert_isolated_db` 保护的是**全量重抓**（会 DROP / RENAME 三张表，一旦落到生产
+    就是 11-19 那类事故）。增量只做「两表配对追加新行」，风险面完全不同，但也不能因此
+    放宽全量那条。物理分成两个函数，让「能不能写生产」在调用点一眼可读，不靠一个布尔
+    参数在里面拐弯。
+
+    Args:
+        db_path: 目标 sqlite 路径。
+        execute: 调用方是否给了 `--execute`（第一道令牌）。
+        yes: 调用方是否给了 `--yes`（第二道令牌，非交互环境必须显式）。
+
+    Returns:
+        绝对路径。
+
+    Raises:
+        RefuseError: 目标落在生产 `data/` 内且两道令牌不齐；或隔离库不满足隔离要求。
+
+    注意 `execute=False`（dry-run）**不**被拒绝：只读地打印一遍计划是安全的，
+    真正要防的是「写」。dry-run 分支会以 `mode=ro` 打开库，不写 progress、不联网。
+    """
+    if not is_prod_db(db_path):
+        # 隔离库：行为完全沿用全量模式的守卫，不放松一毫米。
+        return assert_isolated_db(db_path)
+    if not execute:
+        # dry-run：只读预览计划，不写库/不写 progress/不联网。
+        return os.path.abspath(db_path)
+    import io_bindings
+    if not io_bindings.confirm_prod_write(
+            [os.path.abspath(db_path)], prog="rebuild_daily.py --incremental", yes=yes):
+        raise RefuseError(
+            "拒绝：写生产库 %s 需要二次确认（非交互环境请显式加 --yes）" % db_path)
+    return os.path.abspath(db_path)
+
+
+# ══════════════════════════════════════════════════════════════
+# 增量模式：两表配对追加（起点按每票算）
+# ══════════════════════════════════════════════════════════════
+def table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    """表是否存在（sqlite_master 探测；读操作，不建表、不写库）。"""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)).fetchone()
+    except sqlite3.DatabaseError:
+        return False
+    return row is not None
+
+
+def incremental_start_map(conn: sqlite3.Connection) -> Dict[str, str]:
+    """每只票的增量起点 = `MAX(两表各自 MAX(date))` + 1 天。
+
+    **一条 SQL 取完**（`GROUP BY symbol`），不逐票查 —— 5000 票逐票查会多 5000 次
+    往返，且开跑前的窗口越长、与调度器的两表竞态越难解释。
+
+    用 `UNION ALL` 而不是 JOIN：某些票可能只在一张表里有数据（历史遗留 / 半途中断），
+    JOIN 会让它们整票消失，等于静默漏票。
+
+    Returns:
+        `{symbol: "YYYY-MM-DD"}`（起点日期）。
+    """
+    sql = ("SELECT symbol, MAX(d) FROM ("
+           "  SELECT symbol, MAX(date) AS d FROM %s GROUP BY symbol"
+           "  UNION ALL"
+           "  SELECT symbol, MAX(date) AS d FROM %s GROUP BY symbol"
+           ") GROUP BY symbol" % (TABLE_RAW, TABLE_ADJ))
+    out: Dict[str, str] = {}
+    for sym, mx in conn.execute(sql):
+        if not mx:
+            continue
+        try:
+            d = _dt.strptime(str(mx)[:10], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        out[str(sym)] = (d + _td(days=1)).strftime("%Y-%m-%d")
+    return out
+
+
+def plan_incremental(conn: sqlite3.Connection, symbols: Sequence[str],
+                     end_date: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """算出本次增量的任务清单与跳过清单。
+
+    Args:
+        conn: 目标库连接（只读即可）。
+        symbols: 要处理的 6 位票码；空序列 = 用库里已有 universe。
+        end_date: 收尾日期（通常是今天）。
+
+    Returns:
+        `(tasks, skipped)`。task = `{symbol, bs_code, start, end}`；
+        skipped = `{symbol, reason}`。
+    """
+    starts = incremental_start_map(conn)
+    syms = list(symbols) if symbols else sorted(starts)
+    tasks: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    for sym in syms:
+        start = starts.get(sym)
+        if start is None:
+            # 增量不负责建首段历史：库里一行都没有的票必须走全量 rebuild。
+            skipped.append({"symbol": sym,
+                            "reason": "库中无任何历史（增量不建首段，需全量 rebuild）"})
+            continue
+        if start > end_date:
+            skipped.append({"symbol": sym,
+                            "reason": "已最新（start=%s > end=%s）" % (start, end_date)})
+            continue
+        tasks.append({"symbol": sym, "bs_code": _bs_code(sym),
+                      "start": start, "end": end_date})
+    return tasks, skipped
+
+
+def progress_path_for(db_abs: str) -> str:
+    """断点续传 progress 文件路径（与目标库同目录，不碰生产其他路径）。"""
+    return db_abs + PROGRESS_SUFFIX
+
+
+def default_quota_path(db_abs: str) -> str:
+    """bs_guard 额度文件的默认落点。
+
+    * `BS_QUOTA_PATH` 环境变量给了就尊重（测试/CI 用临时文件）；
+    * 生产库 → 生产额度账本 `data/bs_quota.json`（**必须**共用一个账本，否则
+      独立临时账本会让黑名单/日额度形同虚设）；
+    * 隔离库 → temp 目录下的独立账本，绝不污染生产额度计数。
+    """
+    env = os.environ.get("BS_QUOTA_PATH")
+    if env:
+        return env
+    if is_prod_db(db_abs):
+        return os.path.join(HERE_DATA, "bs_quota.json")
+    return os.path.join(tempfile.gettempdir(), "bs_quota_rebuild_daily.json")
+
+
+def load_progress(path: str, run_date: str) -> Dict[str, Any]:
+    """读 progress；`runDate` 不是今天则视为空（跨日不继承 done 列表）。
+
+    跨日必须重置：`done` 是「今天这次跑已经写成哪些票」，昨天的列表如果继承下来，
+    今天真该抓的票会被直接跳过 —— 那是静默漏数，比报错严重得多。跨日之后的重跑
+    靠 `INSERT OR REPLACE` 幂等 + 起点由库内 MAX(date) 重算，天然安全。
+    """
+    blank: Dict[str, Any] = {"runDate": run_date, "done": [], "updated": [],
+                             "skipped": [], "failed": []}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return blank
+    if not isinstance(data, dict) or data.get("runDate") != run_date:
+        return blank
+    for key in ("done", "updated", "skipped", "failed"):
+        if not isinstance(data.get(key), list):
+            data[key] = []
+    data["runDate"] = run_date
+    return data
+
+
+def save_progress(path: str, prog: Dict[str, Any]) -> None:
+    """原子写 progress（tmp + os.replace）；写失败只告警，不影响已落库的数据。"""
+    data = dict(prog)
+    data["updatedAt"] = _dt.now().isoformat(timespec="seconds")
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError as exc:
+        print("  [警告] progress 写入失败（已落库数据不受影响）：%s" % exc)
+
+
+def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
+                    skipped: List[Dict[str, str]], *, db_abs: str, guard: Any,
+                    end_date: str,
+                    commit_every: int = INCREMENTAL_COMMIT_EVERY,
+                    emit: Any = print) -> Dict[str, Any]:
+    """执行增量抓取 + 两表配对写入（串行、断点续传、失败逐条列出）。
+
+    Args:
+        conn: 已连接的目标库。
+        tasks: `plan_incremental()` 产出的任务清单。
+        skipped: `plan_incremental()` 产出的跳过清单（会并入返回值）。
+        db_abs: 目标库绝对路径（progress 文件放它旁边）。
+        guard: `bs_guard.Guard` 实例（每票 2 次请求）。
+        end_date: 收尾日期。
+        commit_every: 每 N 票落一次 progress。
+        emit: 输出函数（测试可注入收集器）。
+
+    Returns:
+        `{updated, skipped, failed, rows, progress, resumed}`。其中 `updated` /
+        `failed` / `skipped` / `rows` 都是**本次调用**的，progress 文件里另有累计
+        副本（供中断后对账；不要把两处数字混着读）。
+    """
+    run_date = _dt.now().strftime("%Y-%m-%d")
+    ppath = progress_path_for(db_abs)
+    prog = load_progress(ppath, run_date)
+    done = set(str(s) for s in (prog.get("done") or []))
+    # progress 里的累计副本：已成的票不再算失败（它后来补上了），保留其余历史记录
+    prev_updated: List[Dict[str, Any]] = list(prog.get("updated") or [])
+    prev_failed: List[Dict[str, str]] = [
+        f for f in (prog.get("failed") or []) if str(f.get("symbol")) not in done]
+    prev_skipped: List[Dict[str, str]] = list(prog.get("skipped") or [])
+
+    # 本次调用的记录（返回值只报本次，避免「updated=3」其实只抓了 1 只的误导）
+    updated: List[Dict[str, Any]] = []
+    failed: List[Dict[str, str]] = []
+    skipped_all: List[Dict[str, str]] = list(skipped)
+
+    pending = [t for t in tasks if t["symbol"] not in done]
+    resumed = [t["symbol"] for t in tasks if t["symbol"] in done]
+    if resumed:
+        emit("  断点续传：跳过今日已完成的 %d 只（%s%s）"
+             % (len(resumed), ",".join(resumed[:5]), "…" if len(resumed) > 5 else ""))
+
+    def _flush_progress() -> None:
+        save_progress(ppath, {"runDate": run_date, "done": sorted(done),
+                              "updated": prev_updated + updated,
+                              "skipped": prev_skipped + skipped_all,
+                              "failed": prev_failed + failed})
+
+    rows_adj = 0
+    rows_raw = 0
+    # 前置准入：黑名单 / 今日额度。不足就整批不跑，绝不「跑到一半超额」。
+    guard.require_can_run(0)
+
+    for idx, task in enumerate(pending):
+        sym = task["symbol"]
+        remain = guard.remaining()
+        if remain < 2:
+            reason = "bs_guard 今日额度不足（剩余 %d < 2，raw+hfq 各需 1 次）" % remain
+            emit("  ✗ %s: %s" % (sym, reason))
+            failed.append({"symbol": sym, "reason": reason})
+            for rest in pending[idx + 1:]:
+                failed.append({"symbol": rest["symbol"], "reason": "额度不足，未执行"})
+            break
+        blacklisted = False
+        try:
+            # fetch_pair 内部：raw/hfq 各 spend(1) + 节流；两表同源同批配对。
+            pair = fetch_pair(sym, task["bs_code"], task["start"], task["end"], guard)
+            if not pair["bars"]:
+                emit("  · %s: %s~%s 区间内无新 bar（已最新）"
+                     % (sym, task["start"], task["end"]))
+                skipped_all.append({"symbol": sym, "reason": "区间内无新 bar"})
+                done.add(sym)
+            else:
+                wrote = write_pair(conn, pair)
+                rows_adj += wrote["adj"]
+                rows_raw += wrote["raw"]
+                done.add(sym)
+                updated.append({"symbol": sym, "start": task["start"],
+                                "end": task["end"], "bars": len(pair["bars"]),
+                                "adj": wrote["adj"], "raw": wrote["raw"]})
+                emit("  ✓ %s: %s~%s bars=%d 写入 adj=%d/raw=%d"
+                     % (sym, task["start"], task["end"], len(pair["bars"]),
+                        wrote["adj"], wrote["raw"]))
+        except (RefuseError, RuntimeError) as exc:
+            reason = str(exc)
+            failed.append({"symbol": sym, "reason": reason})
+            emit("  ✗ %s: %s" % (sym, reason))
+            blacklisted = "黑名单" in reason or "10001011" in reason
+        if blacklisted:
+            for rest in pending[idx + 1:]:
+                failed.append({"symbol": rest["symbol"],
+                               "reason": "baostock 黑名单，未执行"})
+            break
+        if (idx + 1) % max(1, int(commit_every)) == 0:
+            conn.commit()
+            _flush_progress()
+
+    conn.commit()
+    _flush_progress()
+    return {"updated": updated, "skipped": skipped_all, "failed": failed,
+            "rows": {"adj": rows_adj, "raw": rows_raw}, "progress": ppath,
+            "resumed": resumed, "end": end_date}
+
+
+def summarize_incremental(res: Dict[str, Any]) -> str:
+    """增量结果的一屏汇总（updated / skipped / failed 三行 + 失败票号原因）。"""
+    lines: List[str] = []
+    lines.append("增量汇总（end=%s）：updated=%d skipped=%d failed=%d；写入 adj=%d / raw=%d"
+                 % (res.get("end"), len(res.get("updated") or []),
+                    len(res.get("skipped") or []), len(res.get("failed") or []),
+                    (res.get("rows") or {}).get("adj", 0),
+                    (res.get("rows") or {}).get("raw", 0)))
+    if res.get("resumed"):
+        lines.append("  断点续传跳过（今日已完成）：%s"
+                     % ", ".join(res["resumed"][:10]))
+    if res.get("failed"):
+        lines.append("  失败（逐条列出，不许静默吞错）：")
+        for item in res["failed"]:
+            lines.append("    - %s: %s" % (item.get("symbol"), item.get("reason")))
+    if res.get("skipped"):
+        lines.append("  跳过 %d 只（示例前 5）：%s"
+                     % (len(res["skipped"]),
+                        "; ".join("%s=%s" % (s.get("symbol"), s.get("reason"))
+                                  for s in res["skipped"][:5])))
+    lines.append("  progress: %s" % res.get("progress"))
+    # 机器可读的收尾行：调度器据此把计数写进 state（便于页面显示「补了几只、几只失败」）。
+    # 人看的明细在上面，这一行只给程序读，格式改动要同步 scheduler._parse_incr_result。
+    failed_syms = ",".join(str(f.get("symbol")) for f in (res.get("failed") or [])[:20])
+    lines.append("INCR_RESULT updated=%d skipped=%d failed=%d failedSymbols=%s"
+                 % (len(res.get("updated") or []), len(res.get("skipped") or []),
+                    len(res.get("failed") or []), failed_syms or "-"))
+    return "\n".join(lines)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -412,17 +753,81 @@ def _audit_existing_db(db_abs: str, symbols_csv: str) -> int:
         conn.close()
 
 
+def _incremental_main(args: Any, db_abs: str) -> int:
+    """`--incremental` 分支：读计划 → （dry-run 只打印）→ 配对抓取写入 → 汇总。"""
+    end_date = args.end or _dt.now().strftime("%Y-%m-%d")
+    if not os.path.exists(db_abs):
+        print("✗ 目标库不存在：%s（增量模式不建表；先用全量 rebuild 建首段）" % db_abs)
+        return 2
+    # dry-run 用只读连接：连 `-shm` 都不该被这次「看一眼」创建出来。
+    if args.execute:
+        conn = sqlite3.connect(db_abs, timeout=60)
+    else:
+        conn = sqlite3.connect(
+            "file:%s?mode=ro" % str(db_abs).replace("\\", "/"), uri=True, timeout=10)
+    try:
+        missing = [t for t in (TABLE_RAW, TABLE_ADJ) if not table_exists(conn, t)]
+        if missing:
+            print("✗ 缺表 %s（增量模式不建表/不 DROP；请先跑全量 rebuild）" % missing)
+            return 2
+        symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+        tasks, skipped = plan_incremental(conn, symbols, end_date)
+        print("增量计划：end=%s 待抓 %d 只 / 跳过 %d 只%s"
+              % (end_date, len(tasks), len(skipped),
+                 ("（--symbols 指定 %d 只）" % len(symbols)) if symbols else "（universe=库内全部票）"))
+        for s in skipped[:10]:
+            print("  · 跳过 %s：%s" % (s["symbol"], s["reason"]))
+        if not args.execute:
+            for t in tasks[:10]:
+                print("  → 待抓 %s：%s~%s" % (t["symbol"], t["start"], t["end"]))
+            if len(tasks) > 10:
+                print("  → …… 其余 %d 只" % (len(tasks) - 10))
+            print("\n✓ dry-run 完成：未联网、未写任何库（生产库需 --execute + --yes）。")
+            return 0
+        if not tasks:
+            print("✓ 无需增量（全部已最新）。")
+            return 0
+
+        quota_path = args.quota_path or default_quota_path(db_abs)
+        import bs_guard
+        guard = bs_guard.Guard(path=quota_path)
+        print("✓ bs_guard 额度：%s（今日剩余 %s 次，需 %d 次）"
+              % (quota_path, guard.remaining(), 2 * len(tasks)))
+
+        res = run_incremental(conn, tasks, skipped, db_abs=db_abs, guard=guard,
+                              end_date=end_date,
+                              commit_every=args.commit_every or INCREMENTAL_COMMIT_EVERY)
+        print("\n" + summarize_incremental(res))
+        # 退出码只区分「结构性失败」与「跑完了」：
+        #   * 部分票失败但确实写了数据 → 0（否则 4 只退市票会让因子链永久停摆，
+        #     失败明细已经逐条打印 + INCR_RESULT 计数，不算吞错）；
+        #   * 一只都没写成、却有人失败 → 3（真的没更新，必须让调度器判红）。
+        if not res["updated"] and res["failed"]:
+            print("✗ 本次增量一条都没写成功（%d 只失败），退出码 3" % len(res["failed"]))
+            return 3
+        return 0
+    finally:
+        conn.close()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="价格口径修复：raw/hfq 两表分离重抓（§8.9 I）")
-    ap.add_argument("--db", default="", help="隔离 sqlite 路径（禁止生产 data/；执行模式必填）")
+    ap.add_argument("--db", default="", help="sqlite 路径（全量模式禁止生产 data/；增量模式可用生产库+两锁）")
     ap.add_argument("--symbols", default="", help="逗号分隔的 6 位票码（小样本用）")
-    ap.add_argument("--start", default="2021-01-01")
-    ap.add_argument("--end", default="2021-12-31")
+    ap.add_argument("--start", default="", help="全量模式起点，默认 2021-01-01")
+    ap.add_argument("--end", default="",
+                    help="收尾日期；增量模式默认今天，全量模式默认 2021-12-31")
+    ap.add_argument("--incremental", action="store_true",
+                    help="每日增量：按每票 MAX(两表) + 1 天起，raw/hfq 配对写两表")
+    ap.add_argument("--commit-every", type=int, default=0,
+                    help="增量模式每 N 票落一次 progress（默认 %d）" % INCREMENTAL_COMMIT_EVERY)
+    ap.add_argument("--yes", action="store_true",
+                    help="确认写入生产库（非交互环境必须显式给；仅增量模式用得到）")
     ap.add_argument("--reset", action="store_true", help="先 DROP 两表再建（仅隔离库）")
     ap.add_argument("--rename-legacy", action="store_true", help="演示旧表改名留证 SQL")
     ap.add_argument("--execute", action="store_true", help="真正落盘/联网；默认 dry-run")
     ap.add_argument("--quota-path", default="",
-                    help="bs_guard 独立额度文件；默认 temp 目录（不碰生产额度）")
+                    help="bs_guard 额度文件；生产默认 data/bs_quota.json，隔离库默认 temp")
     ap.add_argument("--audit-db", action="store_true",
                     help="只读复核已有隔离库：点名票 hfq/raw 比值 + adjFactor 台阶；不联网不写库")
     ap.add_argument("--show-plan", action="store_true",
@@ -440,15 +845,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.db:
-        print("✗ 执行模式必须给 --db <隔离库路径>（--show-plan 除外）")
+        print("✗ 执行模式必须给 --db <库路径>（--show-plan 除外）")
         return 2
 
     print("=" * 72)
-    print("rebuild_daily — raw/hfq 两表分离重抓（%s）"
-          % ("EXECUTE" if args.execute else "DRY-RUN"))
+    print("rebuild_daily — raw/hfq 两表分离重抓（%s%s）"
+          % ("EXECUTE" if args.execute else "DRY-RUN",
+             " / 增量模式" if args.incremental else ""))
     print("=" * 72)
 
-    # 1) 隔离守卫（fail-closed）
+    # 1) 目标库判定
+    #    全量重抓 → 只准隔离库（assert_isolated_db 原样保留，语义零改动）；
+    #    增量追加 → 生产库需 --execute + --yes 两道令牌（resolve_incremental_target）。
+    if args.incremental:
+        try:
+            db_abs = resolve_incremental_target(args.db, execute=args.execute,
+                                                yes=args.yes)
+        except RefuseError as exc:
+            print("✗", exc)
+            return 2
+        print("✓ 目标库：%s（%s%s）"
+              % (db_abs,
+                 "生产库" if is_prod_db(args.db) else "隔离库",
+                 ("·dry-run 只读，未联网未写库" if not args.execute
+                  else ("·两锁已通过" if is_prod_db(args.db) else ""))))
+        return _incremental_main(args, db_abs)
+
     try:
         db_abs = assert_isolated_db(args.db)
     except RefuseError as exc:
@@ -472,6 +894,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.execute:
         print("\n✓ dry-run 完成：未建表、未联网、未写任何库。")
         return 0
+
+    args.start = args.start or "2021-01-01"
+    args.end = args.end or "2021-12-31"
 
     # 3) 隔离库建表
     conn = sqlite3.connect(db_abs)
