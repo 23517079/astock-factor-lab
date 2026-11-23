@@ -4,14 +4,21 @@
 scheduler.py — 定时任务调度（增量更新 + 策略扫描 + 因子重算）
 
 做三件重复劳动的事：
-  1) 每个交易日收盘后，把当日行情增量补进本地库（腾讯源，全市场约 1 分钟）
+  1) 每个交易日收盘后，把当日行情增量补进本地库（切表后走 baostock 两表配对增量，
+     全市场约 3~50 分钟 —— 取决于当日缺口与 baostock 的串行节流）
   2) 增量完成后自动跑一遍全市场策略扫描，结果落盘供页面直接读
-  3) 16:10 跑一遍因子重算（`run_factor_pipeline.py`：增量面板 → 缓存 →
+  3) 17:00 跑一遍因子重算（`run_factor_pipeline.py`：增量面板 → 缓存 →
      因子时间序列 → 滚动验证 → 打分 → 导出），约 11 分钟
 
+⚠️ 切表（三表物理分离）之后，**每日增量唯一合法的写价入口**是
+`rebuild_daily.py --incremental`（raw + hfq 同批配对写 `stock_daily` /
+`stock_daily_adj`）。`bulk_backfill.py` 只写 `stock_daily`、完全不碰 `stock_daily_adj`，
+继续用它会让「计算价表」原地不动、因子链锚在过期价格上却毫无报错。所以
+`run_sync()` 先探测 `stock_daily_adj` 是否存在，再决定走哪条路，且**禁止 fallback**。
+
 状态写 data/scheduler_state.json，服务重启后不会重复执行同一天的任务。
-设计上刻意用子进程跑长任务（bulk_backfill.py / run_factor_pipeline.py），
-避免长任务卡住 HTTP 服务。
+设计上刻意用子进程跑长任务（rebuild_daily.py / bulk_backfill.py /
+run_factor_pipeline.py），避免长任务卡住 HTTP 服务。
 
 因子任务的两级去重（为什么需要两级）
 ------------------------------------
@@ -19,11 +26,12 @@ scheduler.py — 定时任务调度（增量更新 + 策略扫描 + 因子重算
       没有它的话「K 线还没到」这个状态会让我们每 30 秒起一次子进程，
       日志瞬间被刷满，而且用户从页面上分不清「今天没跑」和「在反复重试」。
     * 成功级 `last_factor_ok`：sync 迟到成功之后，同一天应该允许补跑
-      一次因子（否则「15:40 增量失败 → 16:10 因子锚在旧数据上」会一直错到明天）。
+      一次因子（否则「15:40 增量失败 → 17:00 因子锚在旧数据上」会一直错到明天）。
       所以尝试级只挡「同一个 sync 状态下的重复尝试」，sync 状态一变就放行。
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -67,14 +75,22 @@ ATTEMPT_GAP_SEC = 30
 # 一次失败的重试代价是「又一遍 11 分钟 + 冷启动读 54.7 秒价格宽表」，
 # 30 秒一retry 会在半小时内把磁盘和 CPU 烧干净，日志也没法看。
 FAIL_RETRY_GAP_SEC = 600
+# 增量同步硬超时。切表后走 baostock 配对增量（每票 2 次请求、串行节流），
+# 5000 票全缺口的极端情况约 50 分钟；90 分钟是「宁可报超时，也不留僵尸子进程」。
+SYNC_TIMEOUT = 60 * 90
+
+# ── 价格表（切表后物理分离）──
+# 行情表（raw，不复权）+ 计算价表（hfq，后复权）。表名写死，不接受参数。
+PRICE_RAW_TABLE = "stock_daily"
+PRICE_ADJ_TABLE = "stock_daily_adj"
 
 DEFAULT_CFG = {
     "enabled": True,
     "sync_time": "15:40",      # 收盘后补当日 K 线
     "scan_time": "15:50",      # 补完数据后跑策略
-    "factor_time": "16:10",    # 因子重算（要等 sync 落库，故排在 scan 之后）
+    "factor_time": "17:00",    # 因子重算（要等 sync 落库 + 计算价表追平，故排在 scan 之后）
     "catch_up": True,          # 启动时若已过时间点且今天未跑，补跑一次
-    "source": "tencent",
+    "source": "baostock",      # 切表后默认源：baostock 后复权，raw/hfq 同批配对
     "workers": 10,
 }
 
@@ -115,6 +131,140 @@ def _seconds_since(iso_text, now):
     except (ValueError, TypeError):
         return None
     return delta if delta >= 0 else None
+
+
+# ══════════════════════════════════════════════════════════════
+# 价格表探测（只读）：决定增量走哪条路 + 因子重算的前置检查
+# ══════════════════════════════════════════════════════════════
+def price_db_path():
+    """调度器要读写的库路径。
+
+    刻意从模块级 `DATA_DIR` **现算**（而不是 import 时冻结）：测试把
+    `S.DATA_DIR` 重定向到临时目录后这里自动跟着走，不会穿到生产库 ——
+    与 `STATE_PATH` / `LOG_PATH` 的重定向口径完全一致。
+    """
+    return os.path.join(DATA_DIR, "sequoia_v2.db")
+
+
+def _ro_connect(db_path):
+    """只读连接（`mode=ro`）：探测表/最大日期不允许对生产库产生任何写副作用。"""
+    uri = "file:%s?mode=ro" % str(db_path).replace("\\", "/")
+    return sqlite3.connect(uri, uri=True, timeout=5)
+
+
+def read_price_tables(db_path=None):
+    """探测库里价格表的存在情况 → `{"exists", "has_raw", "has_adj"}`。
+
+    为什么必须先探测：切表后 `stock_daily_adj` 是唯一计算价表，而
+    `bulk_backfill.py` 只写 `stock_daily`、完全不碰 `_adj`。继续调它 =
+    行情表天天前进、计算价表原地不动，因子链锚在过期价格上却毫无报错。
+    """
+    path = price_db_path() if db_path is None else db_path
+    out = {"exists": False, "has_raw": False, "has_adj": False, "path": path}
+    if not path or not os.path.exists(path):
+        return out
+    out["exists"] = True
+    try:
+        conn = _ro_connect(path)
+    except sqlite3.Error:
+        return out
+    try:
+        for key, name in (("has_raw", PRICE_RAW_TABLE), ("has_adj", PRICE_ADJ_TABLE)):
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (name,)).fetchone()
+            out[key] = row is not None
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return out
+
+
+def table_max_date(table, db_path=None):
+    """`MAX(date)`（只读）。表不存在/无行/读失败 → None。"""
+    path = price_db_path() if db_path is None else db_path
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        conn = _ro_connect(path)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT MAX(date) FROM %s" % table).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
+# `MAX(date)` 在生产库上是 7.1M 行的**覆盖索引扫描**（实测 0.37s/表）：一次 tick
+# 判一次等于每 30 秒烧 0.7s。所以按「库文件 mtime」做键缓存：任何一次写入都会让
+# mtime 变化 → 立刻失效重算，而稳态下最多每 PARITY_CACHE_SEC 秒算一次。
+_PARITY_CACHE = {"key": None, "at": 0.0, "val": None}
+PARITY_CACHE_SEC = 300
+
+
+def price_parity(db_path=None, *, use_cache=True):
+    """计算价表是否追平行情表 → `{"checked", "stale", "adj", "raw"}`。
+
+    * `checked=False`：`stock_daily_adj` 不存在（还没切表）→ 保持旧行为，不干预；
+    * `stale=True`：`_adj` 表存在，但 `MAX(_adj.date) < MAX(stock_daily.date)`
+      （或 `_adj` 一行都没有而行情表有）。此时因子链读的是**旧价格**，
+      「跑完整条链却锚在过期数据上」比「今天不跑」危险得多。
+    """
+    path = price_db_path() if db_path is None else db_path
+    key = None
+    try:
+        key = (str(path), os.path.getmtime(path) if os.path.exists(path) else None)
+    except OSError:
+        key = (str(path), None)
+    now = time.time()
+    if (use_cache and _PARITY_CACHE["key"] == key
+            and (now - _PARITY_CACHE["at"]) < PARITY_CACHE_SEC):
+        return _PARITY_CACHE["val"]
+
+    info = read_price_tables(path)
+    if not info["exists"] or not info["has_adj"]:
+        val = {"checked": False, "stale": False, "adj": None, "raw": None}
+    else:
+        adj = table_max_date(PRICE_ADJ_TABLE, path)
+        raw = table_max_date(PRICE_RAW_TABLE, path) if info["has_raw"] else None
+        if raw is None:
+            val = {"checked": True, "stale": False, "adj": adj, "raw": raw}
+        else:
+            val = {"checked": True, "stale": (adj is None) or (str(adj) < str(raw)),
+                   "adj": adj, "raw": raw}
+    _PARITY_CACHE["key"] = key
+    _PARITY_CACHE["at"] = now
+    _PARITY_CACHE["val"] = val
+    return val
+
+
+def _parse_incr_result(stdout):
+    """解析 `rebuild_daily.py --incremental` 的 `INCR_RESULT` 行。
+
+    解析失败返回空 dict（**不猜、不填默认值**）：调度器的 `last_sync_failed` 只在
+    子进程真的报了数字时才写，缺就是缺，免得把一个编出来的 0 当「全部成功」。
+    """
+    out = {}
+    for line in str(stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("INCR_RESULT"):
+            continue
+        for tok in line.split()[1:]:
+            if "=" not in tok:
+                continue
+            key, value = tok.split("=", 1)
+            if key in ("updated", "skipped", "failed"):
+                try:
+                    out[key] = int(value)
+                except ValueError:
+                    pass
+            elif key == "failedSymbols":
+                out[key] = value
+    return out
 
 
 def _factor_run_info():
@@ -284,56 +434,150 @@ class Scheduler:
 
     # ── 任务：增量同步 ──
     def run_sync(self):
+        """每日增量。切表后走 baostock 两表配对增量，禁止 fallback。
+
+        三条路，**物理不同**，不允许互相兜底：
+
+        1. `stock_daily_adj` 存在 → `rebuild_daily.py --incremental`（唯一合法写价入口，
+           raw + hfq 同批配对写两表）；
+        2. `stock_daily_adj` 不存在 → 保留原 `bulk_backfill.py` 逻辑（未切表的旧环境）；
+        3. 路 1 的前置条件不满足（源不是 baostock）→ **直接失败**并写明原因，
+           绝不回退到路 2 —— 回退就是把前复权价写进 `stock_daily`，那正是要修的病。
+        """
         if self.busy["sync"]:
             return {"ok": False, "message": "增量同步已在执行"}
         self.busy["sync"] = True
         t0 = time.time()
         try:
-            src = self.cfg.get("source", "tencent")
-            # baostock 有额度与黑名单限制：冻结期内直接跳过，不去撞枪口；
-            # 也不自动切到腾讯源——两种复权口径不能混在一张表里。
-            if src == "baostock":
-                try:
-                    import bs_guard
-                    g = bs_guard.Guard()
-                    if g.blacklist_until():
-                        raise RuntimeError(
-                            "baostock 冻结至 %s（还剩 %.1f 小时），本次增量跳过；"
-                            "如需继续更新请把 source 改成 tencent（注意前复权/后复权口径不同）"
-                            % (g.blacklist_until().strftime("%Y-%m-%d %H:%M"),
-                               g.blacklist_remaining_hours()))
-                except ImportError:
-                    pass
-            cmd = [sys.executable, os.path.join(HERE, "bulk_backfill.py"),
-                   "--incremental", "--source", src,
-                   "--workers", str(self.cfg.get("workers", 10))]
-            _log("开始增量同步：%s" % " ".join(cmd[1:]))
-            p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
-                               timeout=60 * 90, encoding="utf-8", errors="ignore")
-            tail = (p.stdout or "")[-800:]
-            ok = p.returncode == 0
-            if not ok:
-                self.last_error = (p.stderr or "")[-400:]
-                _log("增量同步失败 rc=%s：%s" % (p.returncode, (p.stderr or "")[-300:]))
-            else:
-                _log("增量同步完成，耗时 %.0fs" % (time.time() - t0))
+            src = self.cfg.get("source", DEFAULT_CFG["source"])
+            db_path = price_db_path()
+            tables = read_price_tables(db_path)
+            if tables["has_adj"]:
+                if src != "baostock":
+                    return self._fail_sync(
+                        "切表后 tencent 前复权禁止写入 stock_daily，请用 baostock 配对增量"
+                        "（cfg.source=%r；本库已有 %s，增量唯一合法入口是 "
+                        "rebuild_daily.py --incremental，不 fallback）"
+                        % (src, PRICE_ADJ_TABLE))
+                return self._sync_paired(db_path, t0)
+            return self._sync_bulk_backfill(src, t0)
+        except subprocess.TimeoutExpired:
+            self.last_error = "增量同步超时（%d 分钟）" % (SYNC_TIMEOUT // 60)
+            _log(self.last_error)
             self.state["last_sync_date"] = _today()
             self.state["last_sync_at"] = _now().isoformat(timespec="seconds")
-            self.state["last_sync_ok"] = ok
+            self.state["last_sync_ok"] = False
             self.state["last_sync_cost"] = round(time.time() - t0)
-            self.state["last_sync_tail"] = tail
+            self.state["last_sync_error"] = self.last_error
             _save_state(self.state)
-            return {"ok": ok, "output": tail}
-        except subprocess.TimeoutExpired:
-            self.last_error = "增量同步超时（90 分钟）"
-            _log(self.last_error)
             return {"ok": False, "message": self.last_error}
-        except Exception as e:
+        except Exception as e:                      # noqa: BLE001
             self.last_error = str(e)
             _log("增量同步异常：%s" % e)
+            self.state["last_sync_date"] = _today()
+            self.state["last_sync_at"] = _now().isoformat(timespec="seconds")
+            self.state["last_sync_ok"] = False
+            self.state["last_sync_error"] = str(e)[:400]
+            _save_state(self.state)
             return {"ok": False, "message": str(e)}
         finally:
             self.busy["sync"] = False
+
+    def _fail_sync(self, message):
+        """增量未执行/被拒绝：只记状态，**不 fallback 到另一条写价路径**。"""
+        self.last_error = message
+        _log("增量同步未执行：%s" % message)
+        self.state["last_sync_date"] = _today()
+        self.state["last_sync_at"] = _now().isoformat(timespec="seconds")
+        self.state["last_sync_ok"] = False
+        self.state["last_sync_cost"] = 0
+        self.state["last_sync_tail"] = message
+        self.state["last_sync_error"] = message
+        _save_state(self.state)
+        return {"ok": False, "message": message, "refused": True}
+
+    def _record_sync_done(self, *, ok, tail, t0, extra=None):
+        """把一次增量的结果落进 state（sync 三条路共用同一套键）。"""
+        self.state["last_sync_date"] = _today()
+        self.state["last_sync_at"] = _now().isoformat(timespec="seconds")
+        self.state["last_sync_ok"] = ok
+        self.state["last_sync_cost"] = round(time.time() - t0)
+        self.state["last_sync_tail"] = tail
+        self.state["last_sync_error"] = None if ok else (tail or "")[-400:]
+        for k, v in (extra or {}).items():
+            self.state[k] = v
+        _save_state(self.state)
+
+    def _sync_paired(self, db_path, t0):
+        """切表后：`rebuild_daily.py --incremental`（raw + hfq 配对写两表）。
+
+        `--execute` + `--yes` 是 rebuild_daily 要求的两道生产写入令牌；这里由调度器
+        显式给出，因为路径本身已经被 `_adj` 探测 + 源检查锁死，不存在「误调」的余地。
+        """
+        import bs_guard
+        g = bs_guard.Guard()
+        frozen = g.blacklist_until()
+        if frozen:
+            return self._fail_sync(
+                "baostock 冻结至 %s（还剩 %.1f 小时），本次增量跳过；"
+                "切表后不能用 tencent 前复权补写 stock_daily，保持不动等解封"
+                % (frozen.strftime("%Y-%m-%d %H:%M"), g.blacklist_remaining_hours()))
+        cmd = [sys.executable, os.path.join(HERE, "rebuild_daily.py"),
+               "--incremental", "--db", db_path, "--execute", "--yes"]
+        _log("开始增量同步（两表配对）：%s" % " ".join(cmd[1:]))
+        p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
+                           timeout=SYNC_TIMEOUT, encoding="utf-8", errors="ignore")
+        tail = (p.stdout or "")[-800:]
+        ok = p.returncode == 0
+        counts = _parse_incr_result(p.stdout or "")
+        if not ok:
+            self.last_error = (p.stderr or "")[-400:]
+            _log("增量同步失败 rc=%s：%s" % (p.returncode, (p.stderr or "")[-300:]))
+        else:
+            _log("增量同步完成，耗时 %.0fs（updated=%s skipped=%s failed=%s）"
+                 % (time.time() - t0, counts.get("updated"), counts.get("skipped"),
+                    counts.get("failed")))
+            if counts.get("failed"):
+                # 失败票号+原因已在子进程 stdout 逐条列出（不许静默吞错），这里再提一句
+                _log("增量有 %s 只失败：%s" % (counts.get("failed"),
+                                              counts.get("failedSymbols") or "-"))
+        self._record_sync_done(ok=ok, tail=tail, t0=t0,
+                               extra={"last_sync_failed": counts.get("failed"),
+                                      "last_sync_updated": counts.get("updated")})
+        return {"ok": ok, "output": tail, "counts": counts}
+
+    def _sync_bulk_backfill(self, src, t0):
+        """未切表（无 `stock_daily_adj`）的旧路径：`bulk_backfill.py --incremental`。"""
+        # baostock 有额度与黑名单限制：冻结期内直接跳过，不去撞枪口；
+        # 也不自动切到腾讯源——两种复权口径不能混在一张表里。
+        if src == "baostock":
+            try:
+                import bs_guard
+                g = bs_guard.Guard()
+                if g.blacklist_until():
+                    raise RuntimeError(
+                        "baostock 冻结至 %s（还剩 %.1f 小时），本次增量跳过；"
+                        "如需继续更新请把 source 改成 tencent（注意前复权/后复权口径不同）"
+                        % (g.blacklist_until().strftime("%Y-%m-%d %H:%M"),
+                           g.blacklist_remaining_hours()))
+            except ImportError:
+                pass
+        cmd = [sys.executable, os.path.join(HERE, "bulk_backfill.py"),
+               "--incremental", "--source", src,
+               "--workers", str(self.cfg.get("workers", 10))]
+        _log("开始增量同步（未切表·bulk_backfill）：%s" % " ".join(cmd[1:]))
+        p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
+                           timeout=SYNC_TIMEOUT, encoding="utf-8", errors="ignore")
+        tail = (p.stdout or "")[-800:]
+        ok = p.returncode == 0
+        if not ok:
+            self.last_error = (p.stderr or "")[-400:]
+            _log("增量同步失败 rc=%s：%s" % (p.returncode, (p.stderr or "")[-300:]))
+        else:
+            _log("增量同步完成，耗时 %.0fs" % (time.time() - t0))
+        self._record_sync_done(ok=ok, tail=tail, t0=t0)
+        return {"ok": ok, "output": tail}
+
 
     # ── 任务：策略扫描（由 server 注入回调，避免循环依赖）──
     def set_scan_runner(self, fn):
@@ -415,6 +659,20 @@ class Scheduler:
                           else "未执行（%s）" % (st.get("last_sync_date") or "从未"))
             return {"run": False, "block": True, "why": "sync_not_ready", "sig": sig,
                     "reason": "K 线未更新（sync_ok=%s）" % state_text}
+
+        # 价格口径前置检查（2026-11-22 切表）：计算价表必须追平行情表。
+        # 只更新了行情表（raw）而计算价表（_adj）落后时，整条因子链读的都是**旧价格** ——
+        # 「跑完一整条链却锚在过期数据上」比「今天不跑」危险得多，所以跳过并写明原因。
+        # 未切表（无 _adj 表）时 `checked=False`，这里完全不干预，行为与旧版一致。
+        parity = price_parity()
+        if parity.get("stale"):
+            psig = "price_parity|%s|%s" % (parity.get("adj"), parity.get("raw"))
+            reason = ("计算价表未追平行情表（adj=%s / raw=%s）"
+                      % (parity.get("adj"), parity.get("raw")))
+            if st.get("last_factor_sig") == psig:
+                return {"run": False, "reason": "计算价表仍未追平（已记过一次）"}
+            return {"run": False, "block": True, "why": "price_parity_stale",
+                    "sig": psig, "reason": reason}
 
         # 失败退避：今天在**同一个 sync 状态**下已经失败过，10 分钟内不再重试。
         # 没有这一条，一次 exit 2 会演变成「每 30 秒起一个子进程」——
@@ -580,6 +838,13 @@ class Scheduler:
             "last_sync_at": st.get("last_sync_at"),
             "last_sync_ok": st.get("last_sync_ok"),
             "last_sync_cost": st.get("last_sync_cost"),
+            "last_sync_error": st.get("last_sync_error"),
+            # 切表后增量走 rebuild_daily --incremental：把它的计数透出，页面能直接看出
+            # 「今天补了几只、几只失败」，不用去 tail 子进程输出。
+            "last_sync_updated": st.get("last_sync_updated"),
+            "last_sync_failed": st.get("last_sync_failed"),
+            # 计算价表 vs 行情表的追平状态（因子重算的前置条件）
+            "price_parity": price_parity(),
             "last_scan_date": st.get("last_scan_date"),
             "last_scan_at": st.get("last_scan_at"),
             "last_scan_total": st.get("last_scan_total"),
