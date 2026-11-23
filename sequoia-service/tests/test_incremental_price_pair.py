@@ -647,8 +647,16 @@ def case_g5_parity_gate(root):
 
 def case_defaults():
     print("\n[D] 默认配置随切表一起改（不留旧口径默认值）")
-    ok("D1 factor_time 默认 17:00（增量变慢，17:00 才稳定追平）",
-       S.DEFAULT_CFG["factor_time"] == "17:00", S.DEFAULT_CFG["factor_time"])
+    # 2026-11-23 对齐：baostock 当日日线约 17:30 才发布，默认 sync 必须排在它之后。
+    # 旧默认 15:40 会「跑到当日数据还没发布」，只补到 T-1 且页面照样显示已更新 —— 静默错误。
+    ok("D0 默认时刻链 18:00 → 19:40 → 20:00（sync 在 baostock 17:30 发布之后）",
+       S.DEFAULT_CFG["sync_time"] == "18:00"
+       and S.DEFAULT_CFG["scan_time"] == "19:40"
+       and S.DEFAULT_CFG["factor_time"] == "20:00",
+       "%s / %s / %s" % (S.DEFAULT_CFG["sync_time"], S.DEFAULT_CFG["scan_time"],
+                         S.DEFAULT_CFG["factor_time"]))
+    ok("D1 factor_time 默认 20:00（78 分钟配对增量 + scan 之后再算因子）",
+       S.DEFAULT_CFG["factor_time"] == "20:00", S.DEFAULT_CFG["factor_time"])
     ok("D2 source 默认 baostock（切表后唯一合法的配对增量源）",
        S.DEFAULT_CFG["source"] == "baostock", S.DEFAULT_CFG["source"])
     ok("D3 增量走生产库需要 --execute + --yes 两道令牌（缺一即 RefuseError）",

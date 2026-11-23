@@ -89,9 +89,17 @@ PRICE_ADJ_TABLE = "stock_daily_adj"
 
 DEFAULT_CFG = {
     "enabled": True,
-    "sync_time": "15:40",      # 收盘后补当日 K 线
-    "scan_time": "15:50",      # 补完数据后跑策略
-    "factor_time": "17:00",    # 因子重算（要等 sync 落库 + 计算价表追平，故排在 scan 之后）
+    # 三个时刻的依据（改之前先读，别再改回去）：
+    #   · baostock 当日日线约 **17:30** 才发布；sync 排在 18:00 = 发布后留 30 分钟余量。
+    #     若退回 15:40，当日数据还没发布 → 永远只补到 T-1，而页面照样显示「已更新」，
+    #     那是静默错误，比失败更难发现。
+    #   · 全市场 5030 票「raw+hfq 配对增量」实测 0.93s/票 ≈ **78 分钟**（单进程串行节流），
+    #     18:00 起 → 19:20~19:40 结束；超时上限 150 分钟是给「缺口很大」的日子兜底。
+    #   · scan 读 `stock_daily`(raw)，必须等 sync 落完 → 19:40。
+    #   · factor 读 `stock_daily_adj`(hfq)，必须等计算价表追平 raw（另有门禁兜住）→ 20:00。
+    "sync_time": "18:00",      # baostock 17:30 发布当日日线，留 30 分钟余量
+    "scan_time": "19:40",      # 必须晚于 sync（策略读 raw 表）；78 分钟增量 + 20 分钟缓冲
+    "factor_time": "20:00",    # 必须晚于 sync（因子读 _adj 表），且留时间给 scan
     "catch_up": True,          # 启动时若已过时间点且今天未跑，补跑一次
     "source": "baostock",      # 切表后默认源：baostock 后复权，raw/hfq 同批配对
     "workers": 10,
