@@ -218,18 +218,35 @@
     return el && el.checked ? '&relaxed=1' : '';
   }
 
+  // 单飞的前端一侧：按钮自己也要防连点。后端已经会拒绝并发扫描，
+  // 但如果前端还允许连点，用户看到的就是「点了没反应」，只会点得更快。
+  var scanBusy = false;
   function scanAll() {
-    document.getElementById('scanStatus').textContent = '扫描中… 全市场约需 80 秒';
+    if (scanBusy) { toast('扫描进行中，请勿重复点击'); return; }
+    scanBusy = true;
+    var btn = document.getElementById('btnScanAll');
+    if (btn) btn.disabled = true;
+    var st = document.getElementById('scanStatus');
+    st.textContent = '扫描中… 全市场 7 个策略约需 2~5 分钟（首次更慢），请勿重复点击';
+    function done() { scanBusy = false; if (btn) btn.disabled = false; }
     fetch('/api/sequoia/api/scan?name=all' + relaxParam(), { method: 'POST' })
       .then(function (r) { return r.json(); })
-      .then(applyScan)
-      .catch(function (e) { document.getElementById('scanStatus').textContent = '扫描失败：' + e.message; });
+      .then(function (res) {
+        done();
+        if (res && res.busy) {
+          st.textContent = res.message || '已有一份扫描在执行，本次未重复启动';
+          return;
+        }
+        applyScan(res || {});
+      })
+      .catch(function (e) { done(); st.textContent = '扫描失败：' + e.message; });
   }
 
   function scanOne(key) {
     fetch('/api/sequoia/api/scan?name=' + encodeURIComponent(key) + relaxParam(), { method: 'POST' })
       .then(function (r) { return r.json(); })
       .then(function (res) {
+        if (res && res.busy) { toast(res.message || '已有一份扫描在执行'); return; }
         (res.strategies || []).forEach(function (s) {
           var cnt = document.getElementById('cnt-' + s.key);
           if (cnt) cnt.textContent = s.count == null ? '—' : s.count;

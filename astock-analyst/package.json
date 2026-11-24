@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "mock": "node tools/mock-llm.js",
-    "test": "node tests/engine.test.js && node tests/indicators.test.js && node tests/llm.test.js && node tests/ui.test.js && node tests/e2e.test.js",
+    "test": "node tests/engine.test.js && node tests/indicators.test.js && node tests/llm.test.js && node tests/proxy-timeout.test.js && node tests/ui.test.js && node tests/e2e.test.js",
     "cli": "node cli.js"
   },
   "engines": {

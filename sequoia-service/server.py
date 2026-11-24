@@ -118,6 +118,13 @@ STRATEGY_REGISTRY = [
 
 _lock = threading.Lock()
 
+# 手工扫描的单飞锁（非阻塞）。`POST /api/scan` 是同步跑全市场 7 策略，
+# 一次 2~11 分钟；前端等不到结果就会再点一次，而旧实现**每点一次就起一份完整计算**，
+# 并发几份就能把 CPU 打满、越跑越慢，表现就是「一直在扫描」。
+# 所以这里只允许一份在跑：拿不到锁立刻回 busy，绝不排队、绝不重复计算。
+_SCAN_LOCK = threading.Lock()
+_SCAN_STATE = {"startedAt": 0.0, "name": None}
+
 settings = Settings(db_path=DB_PATH, feishu_webhook_url="http://localhost/none")
 engine = DataEngine(settings)
 
@@ -785,7 +792,27 @@ class Handler(BaseHTTPRequestHandler):
         if p.path == "/api/scan":
             name = qs.get("name", ["all"])[0]
             relaxed = qs.get("relaxed", ["0"])[0].lower() in ("1", "true", "yes")
-            self._send(200, do_scan(name, relaxed))
+            # 单飞：同一时刻只允许一份扫描在算。返回 200 + busy 而不是 4xx，
+            # 是因为 Node 反代把 `status>=400` 一律翻译成「伴侣服务不可用」，
+            # 用 409 会让用户看到彻底错误的诊断文案。语义交给 `busy` 字段。
+            if not _SCAN_LOCK.acquire(blocking=False):
+                began = _SCAN_STATE.get("startedAt") or 0.0
+                elapsed = int(time.time() - began) if began else None
+                self._send(200, {
+                    "ok": False,
+                    "busy": True,
+                    "runningName": _SCAN_STATE.get("name"),
+                    "elapsedSec": elapsed,
+                    "message": "扫描已在执行%s，本次未重复启动（重复点击不会加速，只会抢 CPU）"
+                               % ("（已 %d 秒）" % elapsed if elapsed is not None else ""),
+                })
+                return
+            _SCAN_STATE.update({"startedAt": time.time(), "name": name})
+            try:
+                self._send(200, do_scan(name, relaxed))
+            finally:
+                _SCAN_STATE.update({"startedAt": 0.0, "name": None})
+                _SCAN_LOCK.release()
         elif p.path == "/api/backtest":
             hold = int(qs.get("hold", ["5"])[0])
             sample = int(qs.get("sample", ["15"])[0])

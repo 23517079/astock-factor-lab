@@ -23,6 +23,7 @@ var LLM = require('./lib/llm.js');
 var CFG = require('./lib/config.js');
 var PR = require('./lib/prompt.js');
 var S = require('./lib/sources.js');
+var PROXY = require('./lib/proxy.js');
 var PF = require('./lib/portfolio.js');
 var LK = require('./lib/linkage.js');
 var CT = require('./lib/contract.js');   /* L1 统一状态契约 */
@@ -292,34 +293,8 @@ function serveSentiment(res, urlPath) {
 
 /* ---------------- Sequoia-X 伴侣服务代理 + ETF / 行业 ---------------- */
 
-function proxyUrl(fullUrl, method, bodyObj) {
-  return new Promise(function (resolve) {
-    var u;
-    try { u = url.parse(fullUrl); } catch (e) { return resolve({ ok: false, status: 0, error: 'bad url' }); }
-    var lib = u.protocol === 'https:' ? require('https') : http;
-    var data = bodyObj ? JSON.stringify(bodyObj) : null;
-    var opt = {
-      method: method, hostname: u.hostname,
-      port: u.port || (u.protocol === 'https:' ? 443 : 80),
-      path: u.path,
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }
-    };
-    if (data) opt.headers['Content-Length'] = Buffer.byteLength(data);
-    var r = lib.request(opt, function (resp) {
-      var chunks = [];
-      resp.on('data', function (c) { chunks.push(c); });
-      resp.on('end', function () {
-        var text = Buffer.concat(chunks).toString('utf8');
-        var json = null; try { json = JSON.parse(text); } catch (e) { }
-        resolve({ ok: resp.statusCode < 400, status: resp.statusCode, json: json, text: text });
-      });
-    });
-    r.on('error', function (e) { resolve({ ok: false, status: 0, error: e.message }); });
-    if (data) r.write(data);
-    r.end();
-  });
-}
-
+// 反代实现已抽到 lib/proxy.js：它有一条「上游不响应必须超时」的性质需要单测，
+// 写在 server.js 里 require 就会带起整个服务，测不了。
 /* 核心宽基 ETF 列表（对应模板图3） */
 var ETF_LIST = [
   { code: '510050', name: '华夏上证50ETF', idx: '1' },
@@ -655,7 +630,10 @@ var server = http.createServer(async function (req, res) {
       var baseU = (loadCfg().sequoiaUrl || 'http://127.0.0.1:8791').replace(/\/+$/, '');
       var fwdUrl = baseU + sub;
       var fwdBody = (req.method === 'POST') ? await readBody(req) : null;
-      var fwd = await proxyUrl(fwdUrl, req.method, fwdBody);
+      // 扫描是同步全市场计算（实测 2~11 分钟），给足 15 分钟；其余接口 2 分钟足够。
+      var fwdTimeout = sub.indexOf('/api/scan') === 0
+        ? PROXY.SCAN_TIMEOUT_MS : PROXY.DEFAULT_TIMEOUT_MS;
+      var fwd = await PROXY.proxyUrl(fwdUrl, req.method, fwdBody, fwdTimeout);
       if (!fwd.ok) {
         return sendJson(res, fwd.status || 502, {
           ok: false,
