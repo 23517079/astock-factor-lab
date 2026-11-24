@@ -16,6 +16,7 @@ sequoia-service/server.py — Sequoia-X 伴侣服务 HTTP API
   POST /api/scan?name=all|<key>  -> 运行策略，返回命中（含最新价/涨跌/耗时），缓存 scan_results.json
   GET  /api/results              -> 最近一次扫描缓存
   GET  /api/sync-progress        -> 当日增量（配对写两表）实时进度，供页面顶部徽标轮询
+  GET  /api/sentiment            -> 散户社区情绪面板（只读，观察用；不进因子链）
   POST /api/backtest?days=&hold=&sample= -> 轻量回测（后台），算各策略 胜率/均收益
   GET  /api/backtest/results     -> 回测结果缓存
   POST /api/backfill             -> 触发 baostock 全市场回填（后台长任务）
@@ -538,6 +539,173 @@ def sync_progress():
     return res
 
 
+# ---- 散户社区情绪面板（只读，不进因子链）----
+# 数据源是上游 sentiment-community（MIT，14019 行）每天跑一次采集写出的 data/latest.json。
+# 这里只做三件事：读、投影成前端要的窄字段、判「是否落后于行情表」。**绝不触发采集**。
+# 红线：它是 60 个交易日的全市场标量，接进 factor_panel / picks 会变成"情绪因子"，
+# 那就越过了「只当观察面板」的边界 —— 谁要接先找 team-lead。
+SENTIMENT_DIR = (os.environ.get("SENTIMENT_DIR")
+                 or os.path.join(os.path.dirname(HERE), "sentiment-community"))
+SENTIMENT_LATEST = os.path.join(SENTIMENT_DIR, "data", "latest.json")
+SENTIMENT_STATUS_PATH = (os.environ.get("SENTIMENT_STATUS_PATH")
+                         or os.path.join(DATA_DIR, "sentiment_status.json"))
+_SENT_CACHE = {"key": None, "at": 0.0, "loaded": None, "error": None}
+_SENT_CACHE_TTL = 5.0
+
+
+def _num(value):
+    """转 float；转不了给 None（不用 0 冒充"没有"）。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _last_workday(today_str):
+    """最近的工作日（含当天）。只用星期几，与本项目 `sched_time.is_workday` 同口径。"""
+    try:
+        d = datetime.datetime.strptime(str(today_str)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    for _ in range(10):
+        if d.weekday() < 5:
+            return d.isoformat()
+        d -= datetime.timedelta(days=1)
+    return None
+
+
+def read_sentiment_latest(path=None):
+    """读最新情绪快照（5 秒 mtime 缓存）。
+
+    Returns:
+        (raw dict 或 None, 错误原因 或 None)。文件缺失/坏 JSON 都返回原因字符串，
+        **不抛异常** —— 前端每 30 秒拉一次，接口不能因为上游正在原子替换就 500。
+    """
+    path = path or SENTIMENT_LATEST
+    stamp = _file_stamp(path)
+    if stamp is None:
+        return None, "情绪数据尚未生成（%s 不存在），请先跑 tools/sentiment_update.py" % path
+    key = (path, stamp[0], stamp[1])
+    now = time.time()
+    if _SENT_CACHE["key"] == key and (now - _SENT_CACHE["at"]) < _SENT_CACHE_TTL:
+        return _SENT_CACHE["loaded"], _SENT_CACHE["error"]
+    raw, err = None, None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            raw = data
+        else:
+            err = "latest.json 顶层不是对象（实际 %s）" % type(data).__name__
+    except Exception as exc:
+        err = "latest.json 解析失败：%s" % exc
+    _SENT_CACHE.update({"key": key, "at": now, "loaded": raw, "error": err})
+    return raw, err
+
+
+def _project_sectors(raw):
+    """板块指数投影：只留前端画表要的字段，丢掉 samplePosts（那是几百条帖子）。"""
+    out = []
+    items = raw.get("sectorIndices")
+    if not isinstance(items, list):
+        items = raw.get("sectors")
+    for item in (items or []):
+        if not isinstance(item, dict):
+            continue
+        signals = item.get("signals") if isinstance(item.get("signals"), dict) else {}
+        metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+        # 样本条数：优先 metrics.samplePosts（整数），其次是顶层 samplePosts —— 后者
+        # 上游给的是**帖子列表**，直接透传会让响应从几 KB 涨到几百 KB。
+        posts = metrics.get("samplePosts")
+        if posts is None:
+            raw_posts = item.get("samplePosts")
+            posts = len(raw_posts) if isinstance(raw_posts, list) else raw_posts
+        out.append({
+            "name": item.get("name") or item.get("label") or item.get("key"),
+            # 上游叫 parentName/parentKey，早期版本叫 parent —— 三个都认，别再猜
+            "parent": (item.get("parentName") or item.get("parent")
+                       or item.get("parentKey") or item.get("group")),
+            "available": bool(item.get("available", True)),
+            "heat": _num(signals.get("heat", item.get("heat"))),
+            "direction": _num(signals.get("optimism", item.get("direction"))),
+            "posts": _num(posts),
+        })
+    out.sort(key=lambda r: (-1e9 if r.get("heat") is None else -r["heat"]))
+    return out
+
+
+def read_sentiment_status(path=None):
+    """读采集器写的状态（tools/sentiment_update.py）。读不到给 None，不抛。"""
+    path = path or SENTIMENT_STATUS_PATH
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def sentiment_payload():
+    """GET /api/sentiment 的响应体。只读、不触发采集、永不 500。"""
+    raw, err = read_sentiment_latest()
+    status = read_sentiment_status()
+    res = {
+        "ok": raw is not None,
+        "updatedAt": None,
+        "tradeDate": None,
+        "total": None,      # scores.composite  综合
+        "baoma": None,      # scores.baoma      宝妈
+        "xiaobai": None,    # scores.novice     小白
+        "sanhu": None,      # scores.retail     散户
+        "heat": None,
+        "direction": None,
+        "confidence": None,
+        "sectors": [],
+        "stale": False,
+        "staleBasis": None,
+        "lastError": err,
+        "status": status,
+        "dataPath": SENTIMENT_LATEST,
+    }
+    if raw is None:
+        return res
+
+    scores = raw.get("scores") if isinstance(raw.get("scores"), dict) else {}
+    diagnostics = raw.get("diagnostics") if isinstance(raw.get("diagnostics"), dict) else {}
+    signals = raw.get("signals") if isinstance(raw.get("signals"), dict) else {}
+    trade_date = raw.get("marketDate") or diagnostics.get("marketDate")
+    res.update({
+        "updatedAt": raw.get("updatedAt"),
+        "tradeDate": trade_date,
+        "total": _num(scores.get("composite", raw.get("total"))),
+        "baoma": _num(scores.get("baoma", raw.get("baoma"))),
+        "xiaobai": _num(scores.get("novice", scores.get("xiaobai", raw.get("xiaobai")))),
+        "sanhu": _num(scores.get("retail", scores.get("sanhu", raw.get("sanhu")))),
+        "heat": _num(raw.get("heat", signals.get("heat"))),
+        "direction": _num(raw.get("direction", signals.get("optimism"))),
+        "confidence": _num(raw.get("confidence")),
+        "sectors": _project_sectors(raw),
+    })
+    failures = raw.get("failures")
+    res["failures"] = failures if isinstance(failures, list) else []
+    res["sourceCount"] = diagnostics.get("sourceCount")
+    res["freshSourceCount"] = diagnostics.get("freshSourceCount")
+    res["samplePosts"] = diagnostics.get("allSamplePosts")
+
+    # stale 判据：拿**行情表**当锚（不是日历）。数据日落后于我们已有的行情 → 这份情绪过时。
+    # 用锚而不是"今天"是为了避开 17:30 发布、18:00 sync 这些时刻边界：
+    # 早上 10:00 时行情表还停在昨天，情绪也是昨天 —— 那是正常，不该报 stale。
+    anchor = table_max_dates().get("stock_daily")
+    if anchor:
+        res["staleBasis"] = "stock_daily.MAX(date)=%s" % anchor
+        res["stale"] = bool(trade_date and str(trade_date)[:10] < str(anchor)[:10])
+    else:
+        expected = _last_workday(time.strftime("%Y-%m-%d"))
+        res["staleBasis"] = "无行情表锚点，退回最近工作日=%s" % expected
+        res["stale"] = bool(trade_date and expected and str(trade_date)[:10] < expected)
+    return res
+
+
 # ---- HTTP handler ----
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, obj):
@@ -567,6 +735,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/sync-progress":
             # 当日增量实时进度（只读）。前端 nav.js 每 5 秒拉一次画顶部徽标。
             self._send(200, sync_progress())
+        elif path == "/api/sentiment":
+            # 散户社区情绪面板（只读，观察用，不进因子链）。任何失败都回 200 + ok:false。
+            self._send(200, sentiment_payload())
         elif path == "/api/backfill/progress":
             prog = load_json(PROGRESS_PATH)
             if not prog or not prog.get("phase"):

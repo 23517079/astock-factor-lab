@@ -37,6 +37,11 @@ var CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 var HISTORY_DIR = path.join(DATA_DIR, 'history');
 var PORT = parseInt(process.env.ASTOCK_PORT || '8790', 10);
 
+/* 情绪面板（上游 sentiment-community）静态页：只读托管，路径判定见 sentimentPath.js。
+ * 可用 ASTOCK_SENTIMENT_DIR 覆盖（测试/换目录用）。 */
+var SENTIMENT_ROOT = path.resolve(process.env.ASTOCK_SENTIMENT_DIR || path.join(ROOT, '..', 'sentiment-community'));
+var SP = require('./sentimentPath.js');
+
 var MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -261,6 +266,28 @@ function serveStatic(res, urlPath) {
     'Cache-Control': 'no-cache'
   });
   fs.createReadStream(p).pipe(res);
+}
+
+/* ---------------- 情绪面板静态托管（/sentiment/* → sentiment-community） ----------------
+ * 只读、白名单后缀、禁止穿越。判定逻辑全在 sentimentPath.js（纯函数，可测）。
+ * 为什么 iframe 而不是重写 UI：那个面板 1645 行 JS + 65KB CSS，重写等于给它做分支，
+ * 上游一更新我们就得跟。托管原始页面，跟随上游最省事。
+ */
+function serveSentiment(res, urlPath) {
+  var r = SP.resolveSentimentPath(SENTIMENT_ROOT, urlPath);
+  if (!r.ok) return sendText(res, r.code, r.code === 403 ? 'Forbidden' : 'Not Found');
+  var full = r.full;
+  try {
+    if (!fs.existsSync(full) || fs.statSync(full).isDirectory()) return sendText(res, 404, 'Not Found');
+  } catch (e) {
+    return sendText(res, 404, 'Not Found');
+  }
+  var ext = path.extname(full).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': 'no-cache'
+  });
+  fs.createReadStream(full).pipe(res);
 }
 
 /* ---------------- Sequoia-X 伴侣服务代理 + ETF / 行业 ---------------- */
@@ -741,6 +768,11 @@ var server = http.createServer(async function (req, res) {
     if (req.method === 'GET' && p === '/api/picks') {
       var pk = PK.load();
       return sendJson(res, pk.ok ? 200 : 503, pk);
+    }
+
+    /* 情绪面板静态托管（/sentiment/* → ../sentiment-community，只读白名单） */
+    if (req.method === 'GET' && p.indexOf('/sentiment/') === 0) {
+      return serveSentiment(res, p.slice('/sentiment'.length));
     }
 
     /* 静态文件 */

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>散户情绪 · A 股分析终端</title>
+<link rel="stylesheet" href="/milo.css">
+</head>
+<body class="milo">
+
+<div class="m-wrap">
+
+  <div class="m-section-title" style="margin-top:8px">
+    <span class="ic">💬</span>散户社区情绪
+    <span id="stStatus" class="muted" style="font-weight:500;font-size:13px;margin-left:8px">加载中…</span>
+  </div>
+
+  <p class="muted" style="margin:-4px 0 12px">
+    东方财富 / 新浪 / 同花顺 / 淘股吧四个公开社区的文字情绪，按「宝妈 · 小白 · 散户」三类语气分桶。
+    <b>只当观察面板，不进因子链、不参与选股打分</b> —— 它是每天一个全市场标量，
+    拿来做因子等于把几百条帖子的语气当成预测信号，那样站不住。
+  </p>
+
+  <div id="stBar" class="m-card" style="padding:10px 14px;margin-bottom:12px;font-size:13px;display:flex;gap:18px;flex-wrap:wrap;align-items:center">
+    <span id="stUpdated" class="muted">最后更新 —</span>
+    <span id="stTradeDate" class="muted">数据日 —</span>
+    <span id="stScores" class="muted">综合 — · 宝妈 — · 小白 — · 散户 —</span>
+    <span id="stWarn" style="display:none;color:var(--m-accent2);font-weight:600"></span>
+  </div>
+
+  <div class="m-card" style="padding:0;overflow:hidden">
+    <!-- 直接嵌上游面板：它 1645 行 JS + 65KB CSS，重写等于给它做分支，上游一改我们就得跟 -->
+    <iframe id="stFrame" src="/sentiment/dashboard.html"
+            style="width:100%;border:0;display:block;min-height:900px"
+            referrerpolicy="no-referrer"></iframe>
+  </div>
+
+  <p class="muted" style="font-size:12px;margin-top:10px">
+    数据来源：上游 <code>sentiment-community</code>（MIT）每天 18:30 采集一次公开页面；
+    采集失败时保留上一份并在上面显示原因，不会把已有数据清空。
+  </p>
+
+</div>
+
+<script src="/nav.js"></script>
+<script>
+(function () {
+  MiloNav.mount('sentiment');
+
+  var POLL_MS = 30000;       // 一天只更新一次的数据，30 秒足够
+  var timer = null;
+
+  function fmtNum(v) {
+    return (typeof v === 'number' && isFinite(v)) ? v.toFixed(1) : '—';
+  }
+  function fmtTime(s) {
+    // "2026-11-24T18:35:12" → "11-24 18:35"
+    if (typeof s !== 'string' || s.length < 16) return '—';
+    return s.slice(5, 10) + ' ' + s.slice(11, 16);
+  }
+  function setText(id, text) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = text;
+  }
+
+  function render(d) {
+    var statusEl = document.getElementById('stStatus');
+    var warnEl = document.getElementById('stWarn');
+    if (!d || !d.ok) {
+      if (statusEl) statusEl.textContent = '暂无数据';
+      if (warnEl) {
+        warnEl.style.display = '';
+        warnEl.textContent = '⚠ ' + ((d && d.lastError) || '情绪数据未生成');
+      }
+      setText('stUpdated', '最后更新 —');
+      setText('stTradeDate', '数据日 —');
+      setText('stScores', '综合 — · 宝妈 — · 小白 — · 散户 —');
+      return;
+    }
+    if (statusEl) statusEl.textContent = d.stale ? '数据偏旧' : '正常';
+    setText('stUpdated', '最后更新 ' + fmtTime(d.updatedAt));
+    setText('stTradeDate', '数据日 ' + (d.tradeDate || '—'));
+    setText('stScores', '综合 ' + fmtNum(d.total) + ' · 宝妈 ' + fmtNum(d.baoma) +
+      ' · 小白 ' + fmtNum(d.xiaobai) + ' · 散户 ' + fmtNum(d.sanhu));
+    // 采集失败过（status.ok=false）也照实说，别让页面显得一切正常
+    var st = d.status || null;
+    var msg = '';
+    if (d.stale) {
+      msg = '⚠ 数据非最近交易日（最后 ' + (d.tradeDate || '—') + '）';
+    } else if (st && st.ok === false) {
+      msg = '⚠ 今天采集失败' + (st.exitCode !== null && st.exitCode !== undefined ? '（rc=' + st.exitCode + '）' : '') +
+        '，显示的是上一份数据';
+    }
+    if (warnEl) {
+      warnEl.style.display = msg ? '' : 'none';
+      warnEl.textContent = msg;
+    }
+  }
+
+  function fetchOnce() {
+    fetch('/api/sequoia/api/sentiment')
+      .then(function (r) { return r.json(); })
+      .then(render)
+      .catch(function () {
+        var statusEl = document.getElementById('stStatus');
+        if (statusEl) statusEl.textContent = '服务离线';
+      });
+  }
+
+  function start() {
+    if (timer !== null) return;
+    fetchOnce();
+    timer = setInterval(fetchOnce, POLL_MS);
+  }
+  function stop() {
+    if (timer !== null) { clearInterval(timer); timer = null; }
+  }
+
+  // iframe 高度自适应：跨域不适用，但这是同源（8790 自己托管），可以直接量
+  var frame = document.getElementById('stFrame');
+  if (frame) {
+    frame.addEventListener('load', function () {
+      try {
+        var doc = frame.contentDocument || frame.contentWindow.document;
+        var h = Math.max(doc.documentElement.scrollHeight || 0, doc.body.scrollHeight || 0);
+        if (h > 200) frame.style.height = (h + 24) + 'px';
+      } catch (e) { /* 量不到就保持 min-height，不影响可用性 */ }
+    });
+  }
+
+  start();
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stop(); else start();
+  });
+})();
+</script>
+</body>
+</html>

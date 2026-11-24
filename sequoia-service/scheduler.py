@@ -81,6 +81,10 @@ FAIL_RETRY_GAP_SEC = 600
 # 而 `_tick` 判定「今天已跑过 sync」当天不会重跑，等于人为造出「计算价表落后」，
 # 因子重算被追平门禁挡住却没人知道。宁可多等一小时，也不要卡在半路。
 SYNC_TIMEOUT = 60 * 150
+# 情绪采集：上游全量抓 4 平台 × 30 板块，正常 5~12 分钟；35 分钟到点必停。
+# 比 tools/sentiment_update.py 自己的 1800 秒再宽 5 分钟 —— 让"上游超时"由内层先记成
+# timeout=True（带 stderr 尾巴），而不是外层 kill 掉一个还在正常等内层记录的子进程。
+SENTIMENT_TIMEOUT = 60 * 35
 
 # ── 价格表（切表后物理分离）──
 # 行情表（raw，不复权）+ 计算价表（hfq，后复权）。表名写死，不接受参数。
@@ -100,6 +104,10 @@ DEFAULT_CFG = {
     "sync_time": "18:00",      # baostock 17:30 发布当日日线，留 30 分钟余量
     "scan_time": "19:40",      # 必须晚于 sync（策略读 raw 表）；78 分钟增量 + 20 分钟缓冲
     "factor_time": "20:00",    # 必须晚于 sync（因子读 _adj 表），且留时间给 scan
+    # 散户社区情绪采集（观察面板，**不进因子链**）。18:30 = sync 起跑后 30 分钟，
+    # 与 sync 并行跑（它是独立的上游爬虫，不读我们的库，互不阻塞）；放在 scan 之前
+    # 只是为了让页面在 19:40 扫描前就有当日情绪。失败只记状态，绝不影响后面两件。
+    "sentiment_time": "18:30",
     "catch_up": True,          # 启动时若已过时间点且今天未跑，补跑一次
     "source": "baostock",      # 切表后默认源：baostock 后复权，raw/hfq 同批配对
     "workers": 10,
@@ -348,7 +356,7 @@ class Scheduler:
         self._load_cfg()
         self.state = _load_state()
         self.lock = threading.Lock()
-        self.busy = {"sync": False, "scan": False, "factor": False}
+        self.busy = {"sync": False, "scan": False, "factor": False, "sentiment": False}
         self.last_error = None
         self.thread = None
         self.stopping = False
@@ -384,9 +392,11 @@ class Scheduler:
         self.stopping = False
         self.thread = threading.Thread(target=self._loop, daemon=True, name="scheduler")
         self.thread.start()
-        _log("调度器已启动：增量 %s / 扫描 %s / 因子 %s（enabled=%s）"
+        _log("调度器已启动：增量 %s / 扫描 %s / 因子 %s / 情绪 %s（enabled=%s）"
              % (self.cfg["sync_time"], self.cfg["scan_time"],
-                self.cfg["factor_time"], self.cfg["enabled"]))
+                self.cfg["factor_time"],
+                self.cfg.get("sentiment_time") or DEFAULT_CFG["sentiment_time"],
+                self.cfg["enabled"]))
 
     def stop(self):
         self.stopping = True
@@ -427,11 +437,24 @@ class Scheduler:
             if scan_due and st.get("last_scan_date") != today:
                 _log("启动补跑：今日扫描尚未执行，立即开始")
                 self.run_scan()
+            sent_h, sent_m = _hm(self.cfg.get("sentiment_time") or DEFAULT_CFG["sentiment_time"])
+            if ((now.hour, now.minute) >= (sent_h, sent_m)
+                    and st.get("last_sentiment_date") != today):
+                _log("启动补跑：今日情绪采集尚未执行，立即开始")
+                self.run_sentiment()
 
         if sync_due and st.get("last_sync_date") != today and not self.busy["sync"]:
             self.run_sync()
         if scan_due and st.get("last_scan_date") != today and not self.busy["scan"]:
             self.run_scan()
+
+        # 情绪采集（观察面板，不进因子链）。**故意放在 sync/scan 判定之后**，
+        # 且 run_sentiment 内部吞掉一切异常 —— 它失败绝不许把后面两件事拖下水。
+        sent_h, sent_m = _hm(self.cfg.get("sentiment_time") or DEFAULT_CFG["sentiment_time"])
+        if ((now.hour, now.minute) >= (sent_h, sent_m)
+                and st.get("last_sentiment_date") != today
+                and not self.busy["sentiment"]):
+            self.run_sentiment()
 
         # 因子重算：门禁（两级去重 + sync 就绪）通过才起子进程。
         # 放在最后是因为它依赖 sync 落库，且不该拖慢前面两件事的判定。
@@ -623,6 +646,63 @@ class Scheduler:
             return {"ok": False, "message": str(e)}
         finally:
             self.busy["scan"] = False
+
+    # ── 任务：散户社区情绪采集（观察面板，不进因子链）──
+    def run_sentiment(self):
+        """跑一次上游采集（`tools/sentiment_update.py`，它再起 `update_index.py`）。
+
+        铁律：**它失败不许影响任何别的事**。所以这里不 raise、也不写 `self.last_error`
+        （那是全局错误位，页面会当成"整个系统坏了"），只记 `last_sentiment_*` 就返回。
+        上游是纯外部爬虫，它今天抓不到跟我们自己的数据一点关系都没有。
+        """
+        if self.busy.get("sentiment"):
+            return {"ok": False, "message": "情绪采集已在执行"}
+        self.busy["sentiment"] = True
+        t0 = time.time()
+        script = os.path.join(HERE, "tools", "sentiment_update.py")
+        try:
+            if not os.path.exists(script):
+                raise RuntimeError("加固脚本不存在：%s" % script)
+            _log("开始散户社区情绪采集（超时 %d 分钟）" % (SENTIMENT_TIMEOUT // 60))
+            p = subprocess.run([sys.executable, script], cwd=HERE,
+                               timeout=SENTIMENT_TIMEOUT, capture_output=True,
+                               text=True, encoding="utf-8", errors="replace")
+            rc = p.returncode
+            ok = rc == 0
+            tail = (p.stdout or "")[-400:]
+            self.state["last_sentiment_date"] = _today()
+            self.state["last_sentiment_at"] = _now().isoformat(timespec="seconds")
+            self.state["last_sentiment_ok"] = ok
+            self.state["last_sentiment_rc"] = rc
+            self.state["last_sentiment_cost"] = round(time.time() - t0)
+            self.state["last_sentiment_error"] = (
+                None if ok else ((p.stderr or "")[-300:] or "rc=%s" % rc))
+            _save_state(self.state)
+            _log("情绪采集%s：rc=%s 耗时 %.0fs（%s）"
+                 % ("完成" if ok else "失败", rc, time.time() - t0, tail[-160:]))
+            return {"ok": ok, "rc": rc, "output": tail}
+        except subprocess.TimeoutExpired:
+            msg = "情绪采集超时（%d 分钟）已 kill" % (SENTIMENT_TIMEOUT // 60)
+            self.state["last_sentiment_date"] = _today()
+            self.state["last_sentiment_at"] = _now().isoformat(timespec="seconds")
+            self.state["last_sentiment_ok"] = False
+            self.state["last_sentiment_rc"] = None
+            self.state["last_sentiment_cost"] = round(time.time() - t0)
+            self.state["last_sentiment_error"] = msg
+            _save_state(self.state)
+            _log(msg)
+            return {"ok": False, "timeout": True, "message": msg}
+        except Exception as e:
+            # 连起子进程都失败（脚本没了/权限/解释器缺失）：记下来，继续跑别的
+            self.state["last_sentiment_date"] = _today()
+            self.state["last_sentiment_at"] = _now().isoformat(timespec="seconds")
+            self.state["last_sentiment_ok"] = False
+            self.state["last_sentiment_error"] = str(e)
+            _save_state(self.state)
+            _log("情绪采集异常：%s" % e)
+            return {"ok": False, "message": str(e)}
+        finally:
+            self.busy["sentiment"] = False
 
     # ── 任务：因子重算（子进程，约 11 分钟）──
     def _factor_gate(self, now, today):
@@ -840,6 +920,14 @@ class Scheduler:
             "factor_time": self.cfg.get("factor_time"),
             "source": self.cfg.get("source"),
             "workers": self.cfg.get("workers"),
+            # 散户社区情绪采集（观察面板；失败只在这里体现，不影响其它任务）
+            "sentiment_time": self.cfg.get("sentiment_time") or DEFAULT_CFG["sentiment_time"],
+            "last_sentiment_date": st.get("last_sentiment_date"),
+            "last_sentiment_at": st.get("last_sentiment_at"),
+            "last_sentiment_ok": st.get("last_sentiment_ok"),
+            "last_sentiment_rc": st.get("last_sentiment_rc"),
+            "last_sentiment_cost": st.get("last_sentiment_cost"),
+            "last_sentiment_error": st.get("last_sentiment_error"),
             "running": self.thread.is_alive() if self.thread else False,
             "busy": dict(self.busy),
             "now": now.isoformat(timespec="seconds"),
@@ -877,4 +965,7 @@ class Scheduler:
                                    st.get("last_scan_date") == today),
             "next_factor": _next_run(now, self.cfg.get("factor_time") or
                                      DEFAULT_CFG["factor_time"], factor_done_today),
+            "next_sentiment": _next_run(now, self.cfg.get("sentiment_time") or
+                                        DEFAULT_CFG["sentiment_time"],
+                                        st.get("last_sentiment_date") == today),
         }

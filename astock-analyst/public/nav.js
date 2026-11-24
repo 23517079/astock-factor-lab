@@ -13,7 +13,8 @@
     { key: 'etf', label: 'ETF监控', href: 'etf.html' },
     { key: 'industry', label: '行业强度', href: 'industry.html' },
     { key: 'picks', label: '智能选股', href: 'picks.html' },
-    { key: 'factors', label: '因子体检', href: 'factors.html' }
+    { key: 'factors', label: '因子体检', href: 'factors.html' },
+    { key: 'sentiment', label: '散户情绪', href: 'sentiment.html' }
   ];
 
   var SYNC_URL = '/api/sequoia/api/sync-progress';
