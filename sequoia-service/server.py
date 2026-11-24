@@ -15,6 +15,7 @@ sequoia-service/server.py — Sequoia-X 伴侣服务 HTTP API
   GET  /api/strategies           -> 策略元信息列表
   POST /api/scan?name=all|<key>  -> 运行策略，返回命中（含最新价/涨跌/耗时），缓存 scan_results.json
   GET  /api/results              -> 最近一次扫描缓存
+  GET  /api/sync-progress        -> 当日增量（配对写两表）实时进度，供页面顶部徽标轮询
   POST /api/backtest?days=&hold=&sample= -> 轻量回测（后台），算各策略 胜率/均收益
   GET  /api/backtest/results     -> 回测结果缓存
   POST /api/backfill             -> 触发 baostock 全市场回填（后台长任务）
@@ -25,11 +26,12 @@ import os
 import sys
 import json
 import time
+import datetime
 import threading
 import sqlite3
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -56,6 +58,22 @@ DATA_DIR = os.path.dirname(DB_PATH)
 RESULTS_PATH = os.path.join(DATA_DIR, "scan_results.json")
 PROGRESS_PATH = os.path.join(DATA_DIR, "backfill_progress.json")
 BACKTEST_PATH = os.path.join(DATA_DIR, "backtest_results.json")
+
+# 增量断点续传文件：路径规则 = 目标库路径 + ".incr_progress.json"
+# （唯一写入方是 rebuild_daily.py → progress_path_for()，本模块只读）。
+# 跟着 SEQUOIA_DB 走，隔离库/生产库各看各的，永远不会读到别人那份。
+INCR_PROGRESS_PATH = (os.environ.get("SEQUOIA_INCR_PROGRESS")
+                      or DB_PATH + ".incr_progress.json")
+
+# 增量总数：全市场 A 股 5030 只（来源 rebuild_daily.FULL_SYMBOLS，与
+# docs/价格数据缺陷诊断.md §5 一致）。这里是**常量**而不是 COUNT(DISTINCT symbol)：
+# 那条 SQL 在 710 万行的生产库上要扫全表（实测约 14 秒），而 /api/sync-progress
+# 每 5 秒就被前端拉一次 —— 看进度绝不能比增量本身还慢。
+TOTAL_SYMBOLS = 5030
+
+# 进度文件「多久没更新就算进程已停」。rebuild_daily 每 20 票落一次盘（实测约 18 秒），
+# 180 秒 = 连续 10 次都没落盘，只可能是进程被杀/崩了，而不是「正在抓一只很慢的票」。
+PROGRESS_STALE_SEC = 180.0
 
 # 写生产声明（供 tests/isolation_scan.py 默认拒绝校验）。
 # 每条理由必须说明「为什么它不能隔离」，含糊理由会被判红。
@@ -325,6 +343,198 @@ def backfill():
         print(f"[sequoia-service] 回填失败: {exc}")
 
 
+# ---- 增量实时进度（只读）----
+# 三个缓存的目的都只有一个：让「看进度」永远比「跑增量」便宜。
+#   · 进度文件 478KB / 每 5 秒被拉一次（且有 N 个页面同时开着）→ 按 mtime 做 2 秒缓存；
+#   · 两张 710 万行表的 MAX(date) 合计约 0.76 秒 → 按库文件 mtime 缓存，写库时自动失效。
+# 两个缓存都只用 mtime 做键，不设「过期时间当真理」：文件没变就复用，变了立刻重算，
+# 因此绝不会出现「进度卡在旧值」这种比没有进度条更坏的体验。
+_PROG_CACHE = {"key": None, "at": 0.0, "loaded": None}
+_PROG_CACHE_TTL = 2.0
+_MAXDATE_CACHE = {"key": None, "data": None}
+
+
+def _file_stamp(path):
+    """(mtime, size) 或 None（文件不存在/无权限）。用于构造缓存键。"""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime, st.st_size)
+    except OSError:
+        return None
+
+
+def clear_sync_caches():
+    """清掉两个读缓存。生产靠 mtime 自动失效；测试需要「刚写完立刻读到」时显式调一下。"""
+    _PROG_CACHE.update({"key": None, "at": 0.0, "loaded": None})
+    _MAXDATE_CACHE.update({"key": None, "data": None})
+
+
+def read_incr_progress(path=None):
+    """读增量 progress 文件。
+
+    Returns:
+        (prog 或 None, (mtime, size) 或 None)。文件不存在/坏 JSON 一律返回 None，
+        **不抛异常** —— 前端每 5 秒拉一次，接口不能因为文件正被原子替换就 500。
+    """
+    path = path or INCR_PROGRESS_PATH
+    stamp = _file_stamp(path)
+    if stamp is None:
+        return None, None
+    key = (path, stamp[0], stamp[1])
+    now = time.time()
+    if _PROG_CACHE["key"] == key and (now - _PROG_CACHE["at"]) < _PROG_CACHE_TTL:
+        return _PROG_CACHE["loaded"], stamp
+    prog = None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            prog = data
+    except Exception:
+        prog = None   # 原子替换的瞬间可能出现半截文件，下一次轮询就好了
+    _PROG_CACHE.update({"key": key, "at": now, "loaded": prog})
+    return prog, stamp
+
+
+def table_max_dates(db_path=None):
+    """三张表的 MAX(date)；任一失败给 None（**不抛错、不用 0 冒充、不用今天冒充**）。
+
+    连接一律 `?mode=ro`：服务运行期绝不能因为「看进度」而在生产库上开写事务
+    （写连接会创建 -wal/-shm，等同改动了生产目录）。
+
+    缓存键 = (库路径, 库文件 mtime, -wal 文件 mtime)。增量每 20 票 commit 一次，
+    WAL 模式下 mtime 变化落在 -wal 上，所以两个都要进键，否则缓存会把旧日期一直喂回来。
+    """
+    db_path = db_path or DB_PATH
+    key = (db_path, _file_stamp(db_path), _file_stamp(db_path + "-wal"))
+    cached = _MAXDATE_CACHE["data"]
+    if _MAXDATE_CACHE["key"] == key and cached is not None:
+        return cached
+    out = {"stock_daily": None, "stock_daily_adj": None, "factor_panel": None}
+    if key[1] is not None:
+        conn = None
+        try:
+            # uri=True + mode=ro：只读打开，不建库、不建 -wal/-shm、不开写事务。
+            # 反斜杠统一换成正斜杠再 percent-encode，Windows 路径 + 中文目录都稳。
+            posix = os.path.abspath(db_path).replace(os.sep, "/")
+            uri = "file:%s?mode=ro" % quote(posix, safe="/:")
+            conn = sqlite3.connect(uri, uri=True, timeout=5)
+            for tbl in list(out):
+                try:
+                    row = conn.execute("SELECT MAX(date) FROM %s" % tbl).fetchone()
+                    val = row[0] if row else None
+                    out[tbl] = str(val) if val else None
+                except Exception:
+                    out[tbl] = None   # 表不存在 → null，不要让整个接口陪葬
+        except Exception:
+            out = {"stock_daily": None, "stock_daily_adj": None, "factor_panel": None}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    _MAXDATE_CACHE.update({"key": key, "data": out})
+    return out
+
+
+def _age_seconds(ts, fallback_mtime=None):
+    """updatedAt 距现在多少秒；解析不出来就用文件 mtime 兜底。都拿不到给 None。
+
+    updatedAt 是 `datetime.now().isoformat(timespec="seconds")` 的本地朴素时间。
+    """
+    if isinstance(ts, str) and ts.strip():
+        try:
+            dt = datetime.datetime.fromisoformat(ts.strip())
+            if dt.tzinfo is not None:
+                dt = dt.astimezone().replace(tzinfo=None)
+            return max(0.0, (datetime.datetime.now() - dt).total_seconds())
+        except Exception:
+            pass
+    if fallback_mtime:
+        try:
+            return max(0.0, time.time() - float(fallback_mtime))
+        except Exception:
+            return None
+    return None
+
+
+def sync_progress():
+    """GET /api/sync-progress 的响应体（纯只读，任何异常都不抛给调用方）。
+
+    状态语义（写死，不要自创）：
+      * 无进度文件              → running=False, finished=False, hasFile=False
+      * runDate != 今天         → running=False, finished=False（昨天的记录不算在跑）
+      * 今天 且 done >= total   → finished=True,  running=False
+      * 今天 且 done <  total   → updatedAt 距今 ≤180s → running=True
+                                  超过 180s            → running=False, stale=True
+    """
+    prog, stamp = read_incr_progress()
+    res = {
+        "hasFile": prog is not None,
+        "running": False,
+        "finished": False,
+        "stale": False,
+        "runDate": None,
+        "done": 0,
+        "total": TOTAL_SYMBOLS,
+        "pct": 0.0,
+        "failed": 0,
+        "updatedAt": None,
+        "ageSec": None,
+        "rawMax": None,
+        "adjMax": None,
+        "panelMax": None,
+    }
+    # 三表截止日与「有没有进度文件」无关，永远尽力给（拿不到就是 null）
+    mx = table_max_dates()
+    res["rawMax"] = mx.get("stock_daily")
+    res["adjMax"] = mx.get("stock_daily_adj")
+    res["panelMax"] = mx.get("factor_panel")
+    if prog is None:
+        return res
+
+    done_list = prog.get("done")
+    if isinstance(done_list, list):
+        done = len(done_list)
+    else:
+        upd = prog.get("updated")
+        done = len(upd) if isinstance(upd, list) else 0
+    failed_list = prog.get("failed")
+    failed = len(failed_list) if isinstance(failed_list, list) else 0
+    total = TOTAL_SYMBOLS
+    declared = prog.get("total")
+    if isinstance(declared, int) and declared > 0:
+        # 允许本次跑的是子集（--symbols），此时进度文件自己带 total，别拿 5030 硬套
+        total = declared
+    pct = round(done * 100.0 / total, 1) if total else 0.0
+    if pct > 100.0:
+        pct = 100.0     # 兜底：多跑了几只也不显示「101%」
+    run_date = prog.get("runDate")
+    updated_at = prog.get("updatedAt")
+    age = _age_seconds(updated_at, stamp[0] if stamp else None)
+    res.update({
+        "runDate": run_date,
+        "done": done,
+        "total": total,
+        "pct": pct,
+        "failed": failed,
+        "updatedAt": updated_at,
+        "ageSec": None if age is None else round(age, 1),
+    })
+    if str(run_date) != time.strftime("%Y-%m-%d"):
+        # 昨天的记录：既不算在跑，也谈不上「中断」（今天本来就还没开始）
+        return res
+    if done >= total:
+        res["finished"] = True
+        return res
+    if age is not None and age <= PROGRESS_STALE_SEC:
+        res["running"] = True
+    else:
+        res["stale"] = True
+    return res
+
+
 # ---- HTTP handler ----
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, obj):
@@ -351,6 +561,9 @@ class Handler(BaseHTTPRequestHandler):
             st = SCHEDULER.status()
             st["active_runner"] = hasattr(SCHEDULER, "_scan_runner")
             self._send(200, st)
+        elif path == "/api/sync-progress":
+            # 当日增量实时进度（只读）。前端 nav.js 每 5 秒拉一次画顶部徽标。
+            self._send(200, sync_progress())
         elif path == "/api/backfill/progress":
             prog = load_json(PROGRESS_PATH)
             if not prog or not prog.get("phase"):

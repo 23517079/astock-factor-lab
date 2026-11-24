@@ -52,6 +52,29 @@ body.milo {
 .topnav .status { font-size: 12px; color: var(--m-tx3); display: flex; align-items: center; gap: 6px; }
 .topnav .status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--m-up); }
 
+/* 增量实时进度徽标（nav.js 每 5 秒刷新；无进度时整块隐藏，不显示占位文字）
+ * 颜色全部复用上面 :root 的既有变量，不新造色板：
+ *   进行中 → 强调蓝（--m-accent）底 / 文字色 --m-tx2
+ *   完成   → 跌绿（--m-down，A 股里「绿」= 完成态不影响语义，仅作正向提示）
+ *   中断   → 强调橙（--m-accent2）
+ *   有失败 → 涨红（--m-up）文字
+ * 窄屏/导航挤压时徽标自身收缩并省略（max-width + ellipsis），绝不覆盖链接点击区。
+ */
+.topnav .navsync {
+  font-size: 12px; font-weight: 600; line-height: 1;
+  color: var(--m-tx2);
+  padding: 6px 10px; border-radius: 999px;
+  border: 1px solid var(--m-line2); background: var(--m-card2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 46vw; flex: 0 0 auto;
+  margin-right: 10px;
+  font-variant-numeric: tabular-nums;   /* 数字跳动时不抖动 */
+}
+.topnav .navsync--run { color: var(--m-accent); border-color: #cfe0ff; background: #eaf1ff; }
+.topnav .navsync--ok { color: var(--m-down); border-color: #c9ecdc; background: #eafaf3; }
+.topnav .navsync--warn { color: var(--m-accent2); border-color: #ffe0c9; background: #fff5ec; }
+.topnav .navsync--bad { color: var(--m-up); }
+
 /* ---------- 通用卡片/容器 ---------- */
 .m-wrap { max-width: 1180px; margin: 0 auto; padding: 22px 22px 60px; }
 .m-card {
