@@ -473,11 +473,17 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
     attempted = 0
 
     def _flush_progress() -> None:
+        # 过滤要在**写入时**做，不能只在入口算一次 `prev_failed`：
+        # 上一轮失败的票，会在本轮被 --symbols/重跑补回来，此刻它已经进了 `done`。
+        # 若沿用入口那份快照，进度文件会一直挂着「失败 1263」而实际早已补齐 ——
+        # 徽标就是这么把「已修好」显示成「还在错」的（2026-11-24 实测踩到）。
+        still_failed = [f for f in (prev_failed + failed)
+                        if _fail_symbol(f) not in done]
         data = {"runDate": run_date, "done": sorted(done),
                 "total": plan_total,
                 "updated": prev_updated + updated,
                 "skipped": prev_skipped + skipped_all,
-                "failed": prev_failed + failed}
+                "failed": still_failed}
         if abort_msg:
             # 中断原因必须落盘：否则前端只看到「进度不动 + 疑似中断」，事后无从复盘
             data["message"] = abort_msg
