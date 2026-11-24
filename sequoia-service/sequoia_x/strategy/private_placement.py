@@ -16,6 +16,18 @@ class PrivatePlacementStrategy(BaseStrategy):
     数据源：akshare stock_qbzf_em()（东方财富-全部增发）
     逻辑：筛选最近 7 天内发行日期的定向增发公告，推送至飞书。
 
+    失败语义（与项目红线「单源不伪装、错要可见」一致）
+    --------------------------------------------------
+    这个策略只有 akshare 一个数据源，没有兜底。所以三种情况必须**分开**：
+
+      * `import akshare` 失败 → 抛 `RuntimeError`（**功能不可用**）；
+      * `ak.stock_qbzf_em()` 失败 → 抛 `RuntimeError`（**数据源失败**）；
+      * 请求成功但没有符合条件的公告 → `logger.info` + 返回 `[]`（**今天确实没有**）。
+
+    前两种以前被 `except Exception: return []` 吞掉，`server.do_scan()` 拿到的 item
+    是 `count=0` 且**没有 error 字段**，前端显示"定增套利 0 只"——用户会读成"今天没有
+    定增机会"，实际是功能根本不可用。那是静默错数，不是容错。
+
     Attributes:
         webhook_key: 路由到 'private_placement' 飞书机器人。
     """
@@ -24,16 +36,26 @@ class PrivatePlacementStrategy(BaseStrategy):
     _LOOKBACK_DAYS: int = 7  # 回看天数，覆盖一周内的新公告
 
     def run(self) -> list[str]:
-        """拉取定增公告，返回近期有定向增发的股票代码列表。"""
+        """拉取定增公告，返回近期有定向增发的股票代码列表。
+
+        Raises:
+            RuntimeError: 未安装 akshare，或数据源调用失败。
+        """
         try:
             import akshare as ak
+        except ImportError as exc:
+            # 依赖缺失与"今天没有定增"是两件事：前者功能不可用，必须冒到接口层。
+            raise RuntimeError(
+                "依赖缺失：未安装 akshare，定增公告无法获取（pip install akshare）"
+            ) from exc
 
+        try:
             df = ak.stock_qbzf_em()
         except Exception as exc:
-            logger.error(f"PrivatePlacementStrategy 获取定增数据失败：{exc}")
-            return []
+            raise RuntimeError("定增数据源失败：%s" % exc) from exc
 
         if df is None or df.empty:
+            # 请求成功、结果为 0 条 —— 这是正常的"今天没有"，不报错。
             logger.info("PrivatePlacementStrategy 无定增数据")
             return []
 
