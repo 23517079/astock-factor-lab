@@ -102,6 +102,44 @@ LEGACY_EXPECTED_ROWS = 6577120
 INCREMENTAL_COMMIT_EVERY = 20
 PROGRESS_SUFFIX = ".incr_progress.json"
 
+# ── 网络错误自愈 / 熔断（2026-11-24 事故：连续 1263 只 10002007 白烧额度）──
+# baostock 会话中途被掐时，`query_history_k_data_plus` 会稳定返回
+# 10002007「网络接收错误」。它不是黑名单（10001011），不过 guard 也不认识它，
+# 于是老代码会一只一只撞下去：0 写入、每票烧 2 次额度，直到把日额度打光。
+# 现在的策略：连续 NET_ERR_RELOGIN_AFTER 票同类网络错 → 强制重登一次（会话自愈），
+# 重登满 NET_ERR_MAX_RELOGIN 次后仍连续错 → 认输并中断，把剩余票留给重跑。
+NET_ERR_RELOGIN_AFTER = 20
+NET_ERR_MAX_RELOGIN = 2
+NET_ERR_MARKERS = ("10002007", "网络接收错误")
+RELOGIN_SLEEP_SEC = 2.0
+
+
+def _is_net_err(msg: Any) -> bool:
+    """这条错误是不是「网络接收类」（可重登自愈）。
+
+    刻意只认 10002007 / 网络接收错误：黑名单 10001011、退市、字段缺失都不能算，
+    否则会把「账号已被封」误判成「网络抖动」，重登一次等于又送一次封禁探测。
+    """
+    s = str(msg or "")
+    return any(m in s for m in NET_ERR_MARKERS)
+
+
+def _fail_symbol(rec: Any) -> str:
+    """从 failed 记录里取票号 —— 兼容新 dict 格式与旧「纯票号字符串」格式。"""
+    if isinstance(rec, dict):
+        return str(rec.get("symbol") or "")
+    return str(rec or "")
+
+
+def _fail_reason(rec: Any) -> str:
+    """从 failed 记录里取原因 —— 兼容 `reason` / `error` 两种写法与纯字符串。"""
+    if isinstance(rec, dict):
+        for k in ("reason", "error", "message"):
+            if rec.get(k):
+                return str(rec[k])
+        return ""
+    return ""
+
 # 列定义：两表同列，adj 表多一个 adjFactor（仅审计）。
 # 金额列列名固定 `turnover`（与生产库/计算函数一致），值取 baostock 真实 amount。
 _COLS = ("symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, "
@@ -400,8 +438,10 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
     done = set(str(s) for s in (prog.get("done") or []))
     # progress 里的累计副本：已成的票不再算失败（它后来补上了），保留其余历史记录
     prev_updated: List[Dict[str, Any]] = list(prog.get("updated") or [])
-    prev_failed: List[Dict[str, str]] = [
-        f for f in (prog.get("failed") or []) if str(f.get("symbol")) not in done]
+    # `_fail_symbol` 兼容旧格式（纯票号字符串）与 dict —— 生产上正在用的进度文件
+    # 就是老格式，直接 f.get("symbol") 会在 str 上抛 AttributeError。
+    prev_failed: List[Any] = [
+        f for f in (prog.get("failed") or []) if _fail_symbol(f) not in done]
     prev_skipped: List[Dict[str, str]] = list(prog.get("skipped") or [])
 
     # 本次调用的记录（返回值只报本次，避免「updated=3」其实只抓了 1 只的误导）
@@ -426,12 +466,23 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
     # 跟着小，`done >= total` 仍能正确判完成，不会被误判成「疑似中断」。
     plan_total = len(done) + len(pending)
 
+    # 网络错自愈 / 熔断状态（见 NET_ERR_* 常量处的说明）
+    consec_net_err = 0
+    relogin_count = 0
+    abort_msg = ""
+    attempted = 0
+
     def _flush_progress() -> None:
-        save_progress(ppath, {"runDate": run_date, "done": sorted(done),
-                              "total": plan_total,
-                              "updated": prev_updated + updated,
-                              "skipped": prev_skipped + skipped_all,
-                              "failed": prev_failed + failed})
+        data = {"runDate": run_date, "done": sorted(done),
+                "total": plan_total,
+                "updated": prev_updated + updated,
+                "skipped": prev_skipped + skipped_all,
+                "failed": prev_failed + failed}
+        if abort_msg:
+            # 中断原因必须落盘：否则前端只看到「进度不动 + 疑似中断」，事后无从复盘
+            data["message"] = abort_msg
+            data["aborted"] = True
+        save_progress(ppath, data)
 
     rows_adj = 0
     rows_raw = 0
@@ -449,6 +500,9 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
                 failed.append({"symbol": rest["symbol"], "reason": "额度不足，未执行"})
             break
         blacklisted = False
+        fetched_ok = False
+        net_err = False
+        attempted += 1
         try:
             # fetch_pair 内部：raw/hfq 各 spend(1) + 节流；两表同源同批配对。
             pair = fetch_pair(sym, task["bs_code"], task["start"], task["end"], guard)
@@ -468,16 +522,43 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
                 emit("  ✓ %s: %s~%s bars=%d 写入 adj=%d/raw=%d"
                      % (sym, task["start"], task["end"], len(pair["bars"]),
                         wrote["adj"], wrote["raw"]))
+            fetched_ok = True
         except (RefuseError, RuntimeError) as exc:
             reason = str(exc)
             failed.append({"symbol": sym, "reason": reason})
             emit("  ✗ %s: %s" % (sym, reason))
             blacklisted = "黑名单" in reason or "10001011" in reason
+            # 网络类错误单独标记：它既不是「这只票有问题」，也不是黑名单，
+            # 而是**会话废了** —— 后面每只都会以同样方式失败，必须重登或中断。
+            net_err = (not blacklisted) and _is_net_err(reason)
         if blacklisted:
             for rest in pending[idx + 1:]:
                 failed.append({"symbol": rest["symbol"],
                                "reason": "baostock 黑名单，未执行"})
             break
+        if fetched_ok:
+            consec_net_err = 0            # 成功一只就清零（非网络错不影响该计数）
+        elif net_err:
+            consec_net_err += 1
+            _note_net_failure(guard)      # 让账本 failures 能反映「打水漂的请求」
+            if consec_net_err >= NET_ERR_RELOGIN_AFTER:
+                if relogin_count >= NET_ERR_MAX_RELOGIN:
+                    left = len(pending) - (idx + 1)
+                    abort_msg = ("连续网络错误，已中断：已写入 %d 只，剩余 %d 只留待重跑"
+                                 "（重登 %d 次仍失败）" % (len(updated), left, relogin_count))
+                    emit("  ✗ " + abort_msg)
+                    break
+                relogin_count += 1
+                emit("  ⚠ 连续 %d 次网络错误，已重新登录 baostock（第 %d/%d 次）"
+                     % (consec_net_err, relogin_count, NET_ERR_MAX_RELOGIN))
+                note_login = getattr(guard, "note_login", None)
+                if callable(note_login):
+                    try:
+                        note_login()      # 重登也算一次对 baostock 的调用
+                    except Exception:
+                        pass
+                _bs_relogin(emit)
+                consec_net_err = 0
         if (idx + 1) % max(1, int(commit_every)) == 0:
             conn.commit()
             _flush_progress()
@@ -486,7 +567,8 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
     _flush_progress()
     return {"updated": updated, "skipped": skipped_all, "failed": failed,
             "rows": {"adj": rows_adj, "raw": rows_raw}, "progress": ppath,
-            "resumed": resumed, "end": end_date}
+            "resumed": resumed, "end": end_date,
+            "aborted": abort_msg, "relogin": relogin_count, "attempted": attempted}
 
 
 def summarize_incremental(res: Dict[str, Any]) -> str:
@@ -500,10 +582,14 @@ def summarize_incremental(res: Dict[str, Any]) -> str:
     if res.get("resumed"):
         lines.append("  断点续传跳过（今日已完成）：%s"
                      % ", ".join(res["resumed"][:10]))
+    if res.get("aborted"):
+        lines.append("  ⚠ 已中断：%s（重登 %d 次）" % (res["aborted"], res.get("relogin", 0)))
+    elif res.get("relogin"):
+        lines.append("  网络错误自愈：重登 baostock %d 次后恢复" % res["relogin"])
     if res.get("failed"):
         lines.append("  失败（逐条列出，不许静默吞错）：")
         for item in res["failed"]:
-            lines.append("    - %s: %s" % (item.get("symbol"), item.get("reason")))
+            lines.append("    - %s: %s" % (_fail_symbol(item), _fail_reason(item)))
     if res.get("skipped"):
         lines.append("  跳过 %d 只（示例前 5）：%s"
                      % (len(res["skipped"]),
@@ -512,7 +598,7 @@ def summarize_incremental(res: Dict[str, Any]) -> str:
     lines.append("  progress: %s" % res.get("progress"))
     # 机器可读的收尾行：调度器据此把计数写进 state（便于页面显示「补了几只、几只失败」）。
     # 人看的明细在上面，这一行只给程序读，格式改动要同步 scheduler._parse_incr_result。
-    failed_syms = ",".join(str(f.get("symbol")) for f in (res.get("failed") or [])[:20])
+    failed_syms = ",".join(_fail_symbol(f) for f in (res.get("failed") or [])[:20])
     lines.append("INCR_RESULT updated=%d skipped=%d failed=%d failedSymbols=%s"
                  % (len(res.get("updated") or []), len(res.get("skipped") or []),
                     len(res.get("failed") or []), failed_syms or "-"))
@@ -582,6 +668,44 @@ def _bs_login_once() -> bool:
         return False
     _BS_STATE["ready"] = True
     return True
+
+
+def _bs_relogin(emit: Any = print) -> bool:
+    """强制重登 baostock（网络错自愈）：logout → sleep → login。
+
+    会话被服务端掐掉后，同一进程里的 socket 已经废了，光重试 query 是不会好的 ——
+    必须重新握手。返回 True 表示重登后可用。**失败也不抛**：调用方要能继续走
+    「重登满次数就中断」的判定，而不是在这里炸掉。
+    """
+    import baostock as bs
+    try:
+        bs.logout()
+    except Exception:
+        pass                       # logout 失败无所谓，目的只是丢旧会话
+    time.sleep(RELOGIN_SLEEP_SEC)
+    _BS_STATE["ready"] = False     # 强制 _bs_login_once 真的去登录
+    try:
+        ok = _bs_login_once()
+    except Exception as exc:
+        emit("  [警告] 重登 baostock 异常：%s" % exc)
+        return False
+    return bool(ok)
+
+
+def _note_net_failure(guard: Any) -> None:
+    """把一次网络失败记进额度账本（`bs_quota.json` 的 failures 字段）。
+
+    为什么不再动 `remaining()`：`fetch_pair()` 是**先 `spend(1)` 再 query**，失败请求
+    早就已经算进 `calls` 了；再把 failures 叠进剩余额度就是重复扣减。这里只补
+    「失败计数」这一个可观测字段 —— 事故当天账本里 `failures=0`，等于事后复盘
+    完全看不出「有多少次是打水漂的」。
+    """
+    fn = getattr(guard, "note_failure", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def _query_adjust(bs_code: str, start: str, end: str, adjustflag: str
@@ -813,7 +937,12 @@ def _incremental_main(args: Any, db_abs: str) -> int:
         # 退出码只区分「结构性失败」与「跑完了」：
         #   * 部分票失败但确实写了数据 → 0（否则 4 只退市票会让因子链永久停摆，
         #     失败明细已经逐条打印 + INCR_RESULT 计数，不算吞错）；
-        #   * 一只都没写成、却有人失败 → 3（真的没更新，必须让调度器判红）。
+        #   * 一只都没写成、却有人失败 → 3（真的没更新，必须让调度器判红）；
+        #   * 因连续网络错误主动中断 → 4（**不能算成功**：剩下的票还没抓，
+        #     算成功会让调度器认为今天跑过了、当天不再重试，缺口就那样留到明天）。
+        if res.get("aborted"):
+            print("✗ %s；退出码 4" % res["aborted"])
+            return 4
         if not res["updated"] and res["failed"]:
             print("✗ 本次增量一条都没写成功（%d 只失败），退出码 3" % len(res["failed"]))
             return 3

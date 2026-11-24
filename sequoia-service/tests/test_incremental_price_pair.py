@@ -17,6 +17,10 @@
   M2 注入「adj 写成 raw 同一份数据」→ **必须判红**
   M3 `cfg.source="tencent"` + `_adj` 表存在 → `run_sync` 拒绝且**零写入**
   M4 断点续传：中途失败后重跑，只补没成的，不重抓已成的
+  M5 连续 20 次网络错（10002007）→ 必须重登一次 baostock
+  M6 重登 2 次后仍连续 20 次 → 中断，且不再拉取后续票（不许静默撞到底）
+  M7 `_is_net_err` 只认网络错，黑名单/退市不算（否则重登=又送一次封禁探测）
+  M8 进度文件 `failed` 新旧格式兼容（旧：纯票号字符串）
 
 必红必绿的写法
 --------------
@@ -34,6 +38,7 @@ G1/G2 与 M1/M2 共用**同一个** `check_pair()` 判据函数：
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -499,6 +504,239 @@ def case_m4_resume(root):
 
 
 # ══════════════════════════════════════════════════════════════
+# M5-M9：网络错误自愈与熔断
+# （2026-11-24 事故回归：连续 1263 只 10002007，0 写入、白烧约 2500 次额度）
+# ══════════════════════════════════════════════════════════════
+NET_ERR_MSG = "baostock query 失败 10002007 网络接收错误。"
+
+
+class CountingGuard(FakeGuard):
+    """在 FakeGuard 之上记 note_failure / note_login 次数（账本可观测性断言用）。"""
+
+    def __init__(self, remaining=1000000):
+        FakeGuard.__init__(self, remaining=remaining)
+        self.failures = 0
+        self.logins = 0
+
+    def note_failure(self, n=1):
+        self.failures += int(n)
+
+    def note_login(self):
+        self.logins += 1
+
+
+def _synthetic_tasks(n, start="2026-11-21", end="2026-11-22"):
+    """直接造任务清单（不依赖库内历史），方便把「连续 N 只网络错」压缩成几十行。"""
+    return [{"symbol": "S%04d" % i, "bs_code": "sh.600000",
+             "start": start, "end": end} for i in range(n)]
+
+
+def _run_net_err(root, n_tasks, relogin_stub, counter):
+    """在隔离库跑一串「全部网络错」的任务，返回 (res, guard, prog)。"""
+    db, conn = make_iso_db(os.path.join(root, "net%d_%d" % (n_tasks, time.time() * 1e6)),
+                           symbols=("600066",))
+    saved_fetch = RD.fetch_pair
+    saved_relogin = RD._bs_relogin
+    saved_sleep = RD.RELOGIN_SLEEP_SEC
+    try:
+        RD.RELOGIN_SLEEP_SEC = 0.0          # 真 sleep 2 秒会让测试白等
+        RD._bs_relogin = relogin_stub
+
+        def _boom(symbol, bs_code, start, end, guard):
+            counter["fetch"] = counter.get("fetch", 0) + 1
+            raise RuntimeError(NET_ERR_MSG)
+
+        RD.fetch_pair = _boom
+        guard = CountingGuard()
+        res = RD.run_incremental(conn, _synthetic_tasks(n_tasks), [], db_abs=db,
+                                 guard=guard, end_date="2026-11-22",
+                                 commit_every=10 ** 6, emit=lambda *a: None)
+        with open(RD.progress_path_for(db), encoding="utf-8") as fh:
+            prog = json.load(fh)
+        return res, guard, prog
+    finally:
+        RD.fetch_pair = saved_fetch
+        RD._bs_relogin = saved_relogin
+        RD.RELOGIN_SLEEP_SEC = saved_sleep
+        conn.close()
+
+
+def case_m5_relogin_once(root):
+    print("\n[M5] 连续 20 次网络错 → 必须重登一次（不是继续静默撞）")
+    counter = {"fetch": 0}
+    calls = {"n": 0, "at": []}
+
+    def _stub(emit=print):
+        calls["n"] += 1
+        calls["at"].append(counter["fetch"])     # 重登发生在第几只之后
+        return True
+
+    res, guard, prog = _run_net_err(root, 25, _stub, counter)
+    ok("M5a 25 只全网络错：重登被调用 1 次", calls["n"] == 1, "relogin=%d" % calls["n"])
+    ok("M5b 重登发生在第 20 只之后（不是第 1 只就重登）",
+       calls["at"] == [RD.NET_ERR_RELOGIN_AFTER],
+       "at=%s 阈值=%d" % (calls["at"], RD.NET_ERR_RELOGIN_AFTER))
+    ok("M5c 25 只都被尝试过（阈值是 20，不是「一到 20 就停」）",
+       counter["fetch"] == 25, "fetch=%d" % counter["fetch"])
+    ok("M5d guard.failures 记到 25 次（旧代码恒为 0，事后无法复盘）",
+       guard.failures == 25, "failures=%d" % guard.failures)
+    ok("M5e guard.note_login 记到 1 次重登", guard.logins == 1, "logins=%d" % guard.logins)
+    ok("M5f 未中断（只触发过一次重登）",
+       not res["aborted"] and res["relogin"] == 1, "aborted=%r relogin=%s" % (res["aborted"], res["relogin"]))
+    ok("M5g 进度文件 failed 带原因（不是只剩票号）",
+       all(isinstance(f, dict) and "网络接收错误" in RD._fail_reason(f)
+           for f in (prog.get("failed") or [])),
+       str((prog.get("failed") or [])[:1]))
+
+
+def case_m5b_relogin_really_logs_in():
+    print("\n[M5] _bs_relogin 真的会 logout + 重新 login（假 baostock 模块，不联网）")
+    class _Res(object):
+        error_code = "0"
+        error_msg = ""
+
+    class FakeBS(object):
+        def __init__(self):
+            self.logins = 0
+            self.logouts = 0
+
+        def login(self):
+            self.logins += 1
+            return _Res()
+
+        def logout(self):
+            self.logouts += 1
+            return _Res()
+
+    fake = FakeBS()
+    saved_mod = sys.modules.get("baostock")
+    saved_state = dict(RD._BS_STATE)
+    saved_sleep = RD.RELOGIN_SLEEP_SEC
+    try:
+        sys.modules["baostock"] = fake
+        RD._BS_STATE.update({"ready": False, "blacklist": False})
+        RD.RELOGIN_SLEEP_SEC = 0.0
+        first = RD._bs_login_once()
+        ok("M5h 初次登录：login 调 1 次", first is True and fake.logins == 1,
+           "logins=%d" % fake.logins)
+        # 会话被服务端掐掉：_BS_STATE 仍 ready=True，光重试 query 不会好
+        again = RD._bs_relogin(lambda *a: None)
+        ok("M5i 重登：login 累计 2 次（初次 + 重登）", fake.logins == 2,
+           "logins=%d" % fake.logins)
+        ok("M5j 重登前先 logout 丢掉已废的会话", fake.logouts == 1,
+           "logouts=%d" % fake.logouts)
+        ok("M5k 重登后 _BS_STATE['ready'] 复位可用", again is True and RD._BS_STATE["ready"] is True)
+    finally:
+        if saved_mod is None:
+            sys.modules.pop("baostock", None)
+        else:
+            sys.modules["baostock"] = saved_mod
+        RD._BS_STATE.update(saved_state)
+        RD.RELOGIN_SLEEP_SEC = saved_sleep
+
+
+def case_m6_abort_after_two_relogins(root):
+    print("\n[M6] 重登 2 次后仍连续 20 次网络错 → 中断，后续票一次都不许再拉")
+    counter = {"fetch": 0}
+    calls = {"n": 0}
+
+    def _stub(emit=print):
+        calls["n"] += 1
+        return False        # 重登也救不回来（服务端持续不可用）
+
+    res, guard, prog = _run_net_err(root, 200, _stub, counter)
+    ok("M6a 已中断：res['aborted'] 含「已中断」",
+       "已中断" in (res.get("aborted") or ""), str(res.get("aborted"))[:90])
+    ok("M6b fetch 只调了 60 次（20+20+20），剩下 140 只一次没碰",
+       counter["fetch"] == 60, "fetch=%d" % counter["fetch"])
+    ok("M6c 重登调用 2 次（NET_ERR_MAX_RELOGIN），之后放弃",
+       calls["n"] == RD.NET_ERR_MAX_RELOGIN, "relogin=%d" % calls["n"])
+    ok("M6d 进度文件 message 含「已中断」且 aborted=true（前端/事后能复盘）",
+       "已中断" in str(prog.get("message")) and prog.get("aborted") is True,
+       str(prog.get("message"))[:90])
+    ok("M6e 中断后 failed 只有真撞过的 60 只，没把没跑的票伪造成失败",
+       len(prog.get("failed") or []) == 60, "failed=%d" % len(prog.get("failed") or []))
+    ok("M6f 中断也不假装写完：updated 为空",
+       len(res["updated"]) == 0)
+
+
+def case_m7_is_net_err():
+    print("\n[M7] _is_net_err 只认网络错（把黑名单/退市当网络错会诱发二次封禁）")
+    true_cases = [
+        "baostock query 失败 10002007 网络接收错误。",
+        "网络接收错误",
+        "报错码 10002007",
+    ]
+    false_cases = [
+        "baostock 黑名单 10001011，立即停止",
+        "baostock query 失败 10001011 你的IP被禁止",
+        "该股已退市，无数据",
+        "",
+        None,
+    ]
+    ok("M7a 10002007 / 「网络接收错误」→ 判真",
+       all(RD._is_net_err(m) is True for m in true_cases))
+    ok("M7b 黑名单 10001011 / 退市 / 空 → 判假",
+       all(RD._is_net_err(m) is False for m in false_cases))
+
+
+def case_m8_old_progress_format(root):
+    print("\n[M8] 进度文件 failed 新旧格式兼容（生产上正在用的是旧格式）")
+    ok("M8a 旧格式纯票号：_fail_symbol 取到票号、_fail_reason 给空串且不抛",
+       RD._fail_symbol("600722") == "600722" and RD._fail_reason("600722") == "")
+    ok("M8b 新格式 dict：reason / error 两种键都认",
+       RD._fail_reason({"symbol": "600722", "reason": "x"}) == "x"
+       and RD._fail_reason({"symbol": "600722", "error": "y"}) == "y")
+
+    db, conn = make_iso_db(os.path.join(root, "m8"), symbols=("600066",))
+    saved_fetch = RD.fetch_pair
+    try:
+        RD.fetch_pair = fake_fetch_pair
+        with open(RD.progress_path_for(db), "w", encoding="utf-8") as fh:
+            json.dump({"runDate": RD._dt.now().strftime("%Y-%m-%d"),
+                       "done": [], "updated": [], "skipped": [],
+                       "failed": ["600722", "600724"]}, fh)   # ← 旧格式
+        tasks, skipped = RD.plan_incremental(conn, [], "2026-11-22")
+        res = RD.run_incremental(conn, tasks, skipped, db_abs=db, guard=FakeGuard(),
+                                 end_date="2026-11-22", commit_every=10 ** 6,
+                                 emit=lambda *a: None)
+        ok("M8c 读到旧格式 failed 不炸，且正常跑完", isinstance(res, dict) and res["updated"],
+           "updated=%d" % len(res.get("updated") or []))
+        with open(RD.progress_path_for(db), encoding="utf-8") as fh:
+            prog = json.load(fh)
+        ok("M8d 旧格式记录原样保留（不丢历史失败）",
+           [RD._fail_symbol(x) for x in prog["failed"]] == ["600722", "600724"],
+           str(prog["failed"]))
+    finally:
+        RD.fetch_pair = saved_fetch
+        conn.close()
+
+
+def case_m9_threshold_is_load_bearing(root):
+    print("\n[M9] 必红：把「连续 N 次就重登」的阈值调到不可能达到（=删掉该判断）")
+    saved = RD.NET_ERR_RELOGIN_AFTER
+    counter = {"fetch": 0}
+    calls = {"n": 0}
+
+    def _stub(emit=print):
+        calls["n"] += 1
+        return True
+
+    try:
+        RD.NET_ERR_RELOGIN_AFTER = 10 ** 6      # 等价于「阈值判断被删掉」
+        res, guard, prog = _run_net_err(root, 25, _stub, counter)
+        ok("M9a 必红证据：阈值失效时 25 只全网络错也不会重登一次 → M5a 会判红",
+           calls["n"] == 0 and counter["fetch"] == 25,
+           "relogin=%d fetch=%d" % (calls["n"], counter["fetch"]))
+        ok("M9b 且会一路撞到底（正是事故形态：0 写入、每只烧 2 次额度）",
+           not res["aborted"] and len(res["failed"]) == 25)
+        ok("M9c 源码里确实拿 NET_ERR_RELOGIN_AFTER 做判定（不是摆设常量）",
+           "NET_ERR_RELOGIN_AFTER" in inspect.getsource(RD.run_incremental))
+    finally:
+        RD.NET_ERR_RELOGIN_AFTER = saved
+
+
+# ══════════════════════════════════════════════════════════════
 # 调度器：M3 fail-closed / M5 未切表保留旧路径 / G5 追平门禁
 # ══════════════════════════════════════════════════════════════
 class FakeProc:
@@ -746,6 +984,12 @@ def main() -> int:
         case_g1_g2_incremental(root)
         case_m1_m2_must_be_red(root)
         case_m4_resume(root)
+        case_m5_relogin_once(root)
+        case_m5b_relogin_really_logs_in()
+        case_m6_abort_after_two_relogins(root)
+        case_m7_is_net_err()
+        case_m8_old_progress_format(root)
+        case_m9_threshold_is_load_bearing(root)
         case_m3_failclosed(root)
         case_m5_legacy_path_kept(root)
         case_m6_scheduler_uses_paired(root)
