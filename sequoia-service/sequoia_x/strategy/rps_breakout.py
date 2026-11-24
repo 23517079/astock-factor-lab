@@ -22,14 +22,24 @@ class RpsBreakoutStrategy(BaseStrategy):
     rps_threshold: int = 90
 
     def run(self) -> list[str]:
+        """按 RPS 极强动量 + 突破选出股票。
+
+        Raises:
+            RuntimeError: 读库失败。**读不到数据 ≠ 今天没有信号** —— 以前这里
+                `except Exception: return []`，`server.do_scan()` 拿到的 item 是
+                `count=0` 且没有 error 字段，页面显示"欧奈尔RPS突破 0 只"，
+                用户读成"今天没机会"，实际是数据根本读不出来（静默错数）。
+        """
         try:
             with sqlite3.connect(self.engine.db_path) as conn:
                 df = pd.read_sql("SELECT symbol, date, close, high FROM stock_daily", conn)
         except Exception as exc:
+            # 先留日志（排障要看原始异常），再抛出去让 do_scan 记成 error 字段。
             logger.error(f"读取数据库失败: {exc}")
-            return []
+            raise RuntimeError("读取数据库失败：%s" % exc) from exc
 
         if df.empty:
+            # 请求成功、表里就是没数据 —— 与"读失败"是两件事，不报错。
             return []
 
         df['date'] = pd.to_datetime(df['date'])

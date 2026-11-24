@@ -211,6 +211,14 @@ def do_scan(name="all", relaxed=False):
                 "key": key, "name": meta[2], "group": meta[3], "desc": meta[4],
                 "count": 0, "cost": 0, "picks": [], "error": str(exc),
             })
+    # 汇总"部分策略异常"：前端 strategy.html 的状态行读的是**结果级** `res.error`
+    # （行内文案读的是 item 级 `s["error"]`）。只往 item 里塞 error、不设这一位，
+    # 页面就只会在行内说"执行异常"，总行仍旧写"共命中 N 只"，用户会以为全跑通了。
+    # 必须在写 RESULTS_PATH **之前**赋值，否则落盘文件里没有这个字段。
+    errored = [s["name"] for s in result["strategies"] if s.get("error")]
+    if errored:
+        result["error"] = True
+        result["errorStrategies"] = errored   # 便于日志/排查，前端不用读
     with _lock:
         with open(RESULTS_PATH, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
