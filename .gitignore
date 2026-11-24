@@ -77,3 +77,6 @@ Thumbs.db
 
 # —— 构建产物（由 CI 生成，不入库）——
 site/
+
+# 上游独立仓库（自带 .git），不纳入本仓库
+sentiment-community/
