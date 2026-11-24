@@ -396,6 +396,39 @@ def load_progress(path: str, run_date: str) -> Dict[str, Any]:
     return data
 
 
+def drop_stale_done(done, tasks, end_date, emit=None):
+    """从 `done` 里剔除「声称写过、但库里还没到 end_date」的票。
+
+    `done` 只证明「今天碰过这只票」，**不证明「库里已经有 end_date 这一行」**。
+    2026-11-24 实测踩到：早上 09:37 跑过一次增量（当时 baostock 还没发布当日数据，
+    抓到的最新一根是 11-23），5030 只照样全被记进 done；晚上 11-24 的真数据出来后
+    再跑，整批被当成「今日已完成」直接跳过，updated=0 —— 数据永远补不上，而进度徽标
+    还显示 100%，比没跑更误导。
+
+    判据用 `tasks`：`plan_incremental()` 已经把库里已达 end_date 的票放进 skipped，
+    所以能出现在 tasks 里就说明库内 MAX(date) 还没到 end，这种票必须重抓。
+
+    反向必须成立且已被测试守住：**跑完之后 tasks 为空 → done 一个都不剔除**。
+    否则调度器每天重跑一次就会把 5030 只全部重抓，额度当天耗尽。
+
+    Args:
+        done: 进度文件里的已完成票集合（或列表）。
+        tasks: 本次 `plan_incremental()` 产出的待抓清单，元素需含 "symbol"。
+        end_date: 本次收尾日期（仅用于提示文案）。
+        emit: 可选输出函数。
+
+    Returns:
+        `(new_done, stale)` —— new_done 为剔除后的集合，stale 为被剔除的票集合。
+    """
+    done = set(str(s) for s in (done or []))
+    task_syms = {t["symbol"] for t in (tasks or [])}
+    stale = done & task_syms
+    if stale and emit:
+        emit("  进度文件误记为已完成的 %d 只，库里其实还没到 %s，本次重抓"
+             % (len(stale), end_date))
+    return done - stale, stale
+
+
 def save_progress(path: str, prog: Dict[str, Any]) -> None:
     """原子写 progress（tmp + os.replace）；写失败只告警，不影响已落库的数据。"""
     data = dict(prog)
@@ -436,6 +469,10 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
     ppath = progress_path_for(db_abs)
     prog = load_progress(ppath, run_date)
     done = set(str(s) for s in (prog.get("done") or []))
+    # `done` 只证明「今天碰过这只票」，不证明「库里已有 end_date 那一行」——
+    # 早上先跑一次（当时当日数据还没发布）会把整批记成已完成，晚上真数据就再也进不来。
+    # 判据与反例（跑完后 tasks 为空时不许重抓）都在 drop_stale_done 的 docstring 里。
+    done, stale_done = drop_stale_done(done, tasks, end_date, emit)
     # progress 里的累计副本：已成的票不再算失败（它后来补上了），保留其余历史记录
     prev_updated: List[Dict[str, Any]] = list(prog.get("updated") or [])
     # `_fail_symbol` 兼容旧格式（纯票号字符串）与 dict —— 生产上正在用的进度文件
