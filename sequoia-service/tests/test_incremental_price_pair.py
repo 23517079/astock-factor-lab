@@ -443,6 +443,11 @@ def case_m4_resume(root):
             prog = json.load(fh)
         ok("M4b progress 落盘：done 里是已成的 2 只（000001 不在）",
            sorted(prog["done"]) == ["300750", "600066"], str(prog["done"]))
+        # progress 里的 total 是「今日计划票数」，供 /api/sync-progress 判「跑完了没有」。
+        # 写 5030 常量会让退市/停牌导致 universe 变小的日子永远判不完成；写 len(tasks)
+        # 又会在断点重跑时被缩小（见 M4h）。
+        ok("M4g progress 里写 total=3（今日计划票数）",
+           prog.get("total") == 3, str(prog.get("total")))
 
         # 第二轮：000001 恢复，另两只已在 done 里 → 只应再抓 1 只
         RD.fetch_pair = fake_fetch_pair
@@ -461,6 +466,33 @@ def case_m4_resume(root):
            guard2.spent == 2, "spent=%d" % guard2.spent)
         rep = check_pair(conn, ("600066", "000001", "300750"))
         ok("M4f 补完后三只票两表全部配对一致", rep["ok"] is True, str(rep["problems"][:2]))
+
+        # M4h：total 的口径陷阱。断点重跑时 `plan_incremental()` 会把「今天已经写过」
+        # 的票判成「已最新」扔进 skipped，tasks 只剩没做的那几只；而 progress 里的 done
+        # 是累计的。若把 total 写成 len(tasks)，前端会拿到 done(3) >= total(1) 立刻判
+        # 「增量完成」—— 一次中断重跑就能骗过进度条。换干净库单独验证。
+        db2, conn2 = make_iso_db(os.path.join(root, "m4_total"),
+                                 symbols=("600066", "000001", "300750"))
+        try:
+            RD.fetch_pair = failing_fetch({"000001"})
+            t2, s2 = RD.plan_incremental(conn2, [], "2026-11-22")
+            RD.run_incremental(conn2, t2, s2, db_abs=db2, guard=FakeGuard(),
+                               end_date="2026-11-22", commit_every=1,
+                               emit=lambda *a: None)
+            RD.fetch_pair = fake_fetch_pair
+            only_one = [t for t in t2 if t["symbol"] == "000001"]
+            skipped_done = [{"symbol": s, "reason": "已最新（start=2026-11-22 > end=2026-11-22）"}
+                            for s in ("600066", "300750")]
+            RD.run_incremental(conn2, only_one, skipped_done, db_abs=db2, guard=FakeGuard(),
+                               end_date="2026-11-22", commit_every=1,
+                               emit=lambda *a: None)
+            with open(RD.progress_path_for(db2), encoding="utf-8") as fh:
+                prog2 = json.load(fh)
+            ok("M4h 断点重跑后 progress.total 仍是 3（写成 len(tasks)=1 会让 done(3)>=total(1) 假判完成）",
+               prog2.get("total") == 3 and len(prog2["done"]) == 3,
+               "total=%s done=%d" % (prog2.get("total"), len(prog2["done"])))
+        finally:
+            conn2.close()
     finally:
         RD.fetch_pair = saved_fetch
         conn.close()

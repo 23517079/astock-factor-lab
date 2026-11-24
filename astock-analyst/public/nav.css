@@ -51,3 +51,23 @@
   width: 8px; height: 8px; border-radius: 50%; background: var(--m-up);
 }
 .topnav .status .dot.ok { background: var(--m-down); }
+
+/* ── 增量实时进度徽标（nav.js 注入 #navSync）─────────────────────────────
+ * ⚠️ 本段与 milo.css 中的同名规则**必须保持一致，勿单独修改**。
+ *    analysis.html 只引 style.css + nav.css（其余 8 页引 milo.css），
+ *    所以两份各留一份，避免为了一个徽标去改页面引用链。
+ *    颜色全部复用上面 :root 的既有变量，不新造色板。 */
+.topnav .navsync {
+  font-size: 12px; font-weight: 600; line-height: 1;
+  color: var(--m-tx2);
+  padding: 6px 10px; border-radius: 999px;
+  border: 1px solid var(--m-line2); background: var(--m-card2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 46vw; flex: 0 0 auto;
+  margin-right: 10px;
+  font-variant-numeric: tabular-nums;   /* 数字跳动时不抖动 */
+}
+.topnav .navsync--run { color: var(--m-accent); border-color: #cfe0ff; background: #eaf1ff; }
+.topnav .navsync--ok { color: var(--m-down); border-color: #c9ecdc; background: #eafaf3; }
+.topnav .navsync--warn { color: var(--m-accent2); border-color: #ffe0c9; background: #fff5ec; }
+.topnav .navsync--bad { color: var(--m-up); }

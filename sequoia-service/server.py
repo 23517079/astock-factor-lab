@@ -505,7 +505,10 @@ def sync_progress():
     total = TOTAL_SYMBOLS
     declared = prog.get("total")
     if isinstance(declared, int) and declared > 0:
-        # 允许本次跑的是子集（--symbols），此时进度文件自己带 total，别拿 5030 硬套
+        # 优先用进度文件里的 total（= 今日计划票数，由 rebuild_daily 写入）。
+        # 它才是「跑完了没有」的正确分母：universe 少于 5030（退市/停牌）时
+        # done 永远到不了 5030，用常量会把「跑完了」误判成「疑似中断」。
+        # 回落到 TOTAL_SYMBOLS 只是为了向前兼容没有该字段的旧进度文件。
         total = declared
     pct = round(done * 100.0 / total, 1) if total else 0.0
     if pct > 100.0:

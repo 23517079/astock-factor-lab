@@ -379,6 +379,135 @@ def case_g7_running_zero():
        r.get("running") is True and r.get("done") == 0 and r.get("pct") == 0.0)
 
 
+# ── T: progress 里的 total 优先于 5030 常量 ─────────────────
+def case_total_priority():
+    print("\n[T] total 优先取 progress 里的值，缺失才回落 5030（向前兼容旧文件）")
+    # T1：有 total 用它当分母
+    write_prog(make_prog(2450, total=4900, age=5))
+    r = server.sync_progress()
+    ok("T1a total=4900（用 progress 里的值，不是常量 5030）", r.get("total") == 4900, str(r.get("total")))
+    ok("T1b pct 按 4900 算 = 50.0", r.get("pct") == 50.0, str(r.get("pct")))
+    ok("T1c running=true（2450 < 4900）", r.get("running") is True)
+
+    # T2：universe 只剩 4900 只时，跑完要能判完成 —— 这正是第 5 条风险的根治
+    write_prog(make_prog(4900, total=4900, age=5))
+    r2 = server.sync_progress()
+    ok("T2a done=4900 / total=4900 → finished=true（不会因为常量 5030 永远判不完成）",
+       r2.get("finished") is True and r2.get("stale") is False)
+
+    # T3：老进度文件没有 total 字段 → 回落 5030
+    old = make_prog(2740, age=5)
+    old.pop("total", None)
+    write_prog(old)
+    r3 = server.sync_progress()
+    ok("T3a 老文件缺 total → 回落 TOTAL_SYMBOLS=5030（仅为向前兼容）",
+       r3.get("total") == 5030 and r3.get("pct") == 54.5, str(r3.get("total")))
+    write_prog(dict(old, total=0))
+    t_zero = server.sync_progress().get("total")
+    write_prog(dict(old, total="4900"))
+    t_str = server.sync_progress().get("total")
+    ok("T3b total 非法值（0 / 字符串）也回落 5030", t_zero == 5030 and t_str == 5030,
+       "total=0→%s, total='4900'→%s" % (t_zero, t_str))
+
+
+# ── P: 第五态 panelLagging（前端判定，用 node 真跑 nav.js）────
+_HARNESS = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const w = {};
+new Function('window', src)(w);
+const cases = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const out = cases.map(function (c) {
+  var kind = w.MiloNav.syncKind(c);
+  var b = w.MiloNav.syncBadge(c, c.__opts || {});
+  return { kind: kind, show: b.show, cls: b.cls, text: b.text };
+});
+process.stdout.write(JSON.stringify(out));
+"""
+
+NAV_JS = os.path.join(os.path.dirname(HERE), "astock-analyst", "public", "nav.js")
+
+
+def _run_nav(cases, nav_path=None):
+    """在 node 里跑 nav.js 的 syncKind/syncBadge（纯函数，不碰 DOM）。"""
+    import subprocess
+    harness = os.path.join(_TMP, "nav_harness.js")
+    cpath = os.path.join(_TMP, "nav_cases.json")
+    with open(harness, "w", encoding="utf-8") as fh:
+        fh.write(_HARNESS)
+    with open(cpath, "w", encoding="utf-8") as fh:
+        json.dump(cases, fh, ensure_ascii=False)
+    proc = subprocess.run(["node", harness, nav_path or NAV_JS, cpath],
+                          capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError("node 执行失败：%s" % (proc.stderr or proc.stdout)[:600])
+    return json.loads(proc.stdout.strip())
+
+
+def _lagging_case():
+    return {"hasFile": True, "running": False, "finished": True, "stale": False,
+            "runDate": TODAY, "done": 5030, "total": 5030, "pct": 100.0, "failed": 0,
+            "updatedAt": iso_ago(5), "ageSec": 5,
+            "rawMax": "2026-11-23", "adjMax": "2026-11-23", "panelMax": "2026-11-18"}
+
+
+def case_panel_lagging():
+    print("\n[P] 第五态 panelLagging：增量跑完但因子面板没追平，必须一直提示（不自动隐藏）")
+    cases = [
+        _lagging_case(),                                                 # 0 应 → panelLagging
+        dict(_lagging_case(), panelMax="2026-11-23"),                     # 1 追平 → finished
+        dict(_lagging_case(), panelMax=None),                             # 2 面板缺失 → finished
+        dict(_lagging_case(), adjMax=None),                               # 3 行情缺失 → finished
+        dict(_lagging_case(), running=True, finished=False, ageSec=5),    # 4 running 压过 lagging
+        dict(_lagging_case(), stale=True, ageSec=600),                    # 5 stale 压过 lagging
+        dict(_lagging_case(), panelMax="2026-11-20"),                     # 6 落后非相邻日 → panelLagging
+    ]
+    res = _run_nav(cases)
+    ok("P1 finished 且 panelMax(11-18) < adjMax(11-23) → kind=panelLagging",
+       res[0]["kind"] == "panelLagging", res[0]["kind"])
+    ok("P2 文案含「因子计算中」并同时给出两个日期（用户能看出差在哪）",
+       "因子计算中" in res[0]["text"] and "11-18" in res[0]["text"]
+       and "11-23" in res[0]["text"], res[0]["text"])
+    ok("P3 用橙色（navsync--warn）且 show=true（不显示就白加了）",
+       res[0]["show"] is True and "navsync--warn" in res[0]["cls"], res[0]["cls"])
+    ok("P4 面板已追平（panelMax == adjMax）→ 回到 finished，不误报",
+       res[1]["kind"] == "finished" and "增量完成" in res[1]["text"], res[1]["kind"])
+    ok("P5 面板日期缺失 → 判 finished（无从判断时不拦人）", res[2]["kind"] == "finished")
+    ok("P6 adjMax 缺失 → 判 finished", res[3]["kind"] == "finished")
+    ok("P7 优先级：running 压过 panelLagging", res[4]["kind"] == "running", res[4]["kind"])
+    ok("P8 优先级：stale 压过 panelLagging", res[5]["kind"] == "stale", res[5]["kind"])
+    ok("P9 落后不止一天也照报（11-20 < 11-23）", res[6]["kind"] == "panelLagging")
+
+
+def case_panel_lagging_must_be_red():
+    print("\n[P] 必红：把 `panelMax < adjMax` 判断删掉，P1/P2/P3 必须判红")
+    with open(NAV_JS, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    target = ("var panelBehind = !!(d.panelMax && d.adjMax && "
+              "String(d.panelMax) < String(d.adjMax));")
+    ok("M2a nav.js 里确实存在 `panelMax < adjMax` 判定（删掉它 → 本项先红）",
+       target in src)
+    if target not in src:
+        return
+    mutant = os.path.join(_TMP, "nav_mutant.js")
+    with open(mutant, "w", encoding="utf-8") as fh:
+        fh.write(src.replace(target, "var panelBehind = false;   // 变异：阈值被删"))
+    res = _run_nav([_lagging_case()], nav_path=mutant)
+    ok("M2b 变异体把同一份输入判成 finished（说明 P1 对「删掉阈值」敏感，不是空跑）",
+       res[0]["kind"] == "finished" and "因子计算中" not in res[0]["text"], res[0]["kind"])
+
+
+def case_nav_syntax():
+    print("\n[P] nav.js 语法与纯函数导出")
+    import subprocess
+    proc = subprocess.run(["node", "--check", NAV_JS], capture_output=True, text=True, timeout=60)
+    ok("P10 node --check public/nav.js 通过", proc.returncode == 0,
+       (proc.stderr or "").strip()[:200])
+    res = _run_nav([{"hasFile": False}])
+    ok("P11 hasFile=false → kind=none 且 show=false（不许显示占位文字）",
+       res[0]["kind"] == "none" and res[0]["show"] is False)
+
+
 def main():
     print("=" * 78)
     print("tests/test_sync_progress_api.py — /api/sync-progress 四态语义 + 只读铁证")
@@ -397,6 +526,10 @@ def main():
         case_g5_failed_visible,
         case_g6_cache,
         case_g7_running_zero,
+        case_total_priority,
+        case_panel_lagging,
+        case_panel_lagging_must_be_red,
+        case_nav_syntax,
         case_prod_untouched,       # 放最后：跑完整套用例后再核生产文件
     ]
     for fn in cases:

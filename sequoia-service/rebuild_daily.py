@@ -415,8 +415,20 @@ def run_incremental(conn: sqlite3.Connection, tasks: List[Dict[str, Any]],
         emit("  断点续传：跳过今日已完成的 %d 只（%s%s）"
              % (len(resumed), ",".join(resumed[:5]), "…" if len(resumed) > 5 else ""))
 
+    # 今日计划票数（写进 progress 的 `total`，供 /api/sync-progress 判「跑完了没有」）。
+    #
+    # 为什么不是 `len(tasks)`：断点续传时 `plan_incremental()` 会把今天已经写过的票
+    # 判成「已最新」扔进 skipped，于是 tasks 只剩剩下的那部分，而 progress 里的 `done`
+    # 是**累计**的（3000 + 剩 2030）。若把 total 写成 len(tasks)=2030，前端会看到
+    # done(3000) >= total(2030) 立刻判「已完成」—— 一个中断重跑就能骗过进度条。
+    # 正确口径 = 今天该处理的票数 = 已完成的 + 还没做的（两者不相交，故直接相加）。
+    # 首次跑就是 len(tasks)（done 为空）；退市/停牌导致 universe 少于 5030 时这个数也
+    # 跟着小，`done >= total` 仍能正确判完成，不会被误判成「疑似中断」。
+    plan_total = len(done) + len(pending)
+
     def _flush_progress() -> None:
         save_progress(ppath, {"runDate": run_date, "done": sorted(done),
+                              "total": plan_total,
                               "updated": prev_updated + updated,
                               "skipped": prev_skipped + skipped_all,
                               "failed": prev_failed + failed})
