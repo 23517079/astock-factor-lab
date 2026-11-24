@@ -175,6 +175,9 @@
   function renderPicks(key, picks, strat) {
     var el = document.getElementById('picks-' + key);
     var led = document.getElementById('led-' + key);
+    // 容器不存在就静默跳过：策略注册表变了（改名/下线）时，旧结果里仍带着老 key，
+    // 这里直接 el.innerHTML 会抛 TypeError，把整页渲染打断成白板。
+    if (!el) return;
     if (!picks || !picks.length) {
       var why = '本次无命中';
       if (strat && strat.error) {
@@ -302,16 +305,62 @@
   document.getElementById('btnScanAll').onclick = scanAll;
   document.getElementById('btnBacktest').onclick = runBacktest;
 
-  // 初始化：拉元信息（失败用兜底）
+  // 初始化只「读上次结果」，绝不自动扫描。
+  //
+  // 原来这里在 strategies 拉完后直接调 scanAll()，注释写的是「首屏就有数据」。
+  // 代价是：**每打开一次这个页面就跑一遍全市场 7 策略**（实测单策略 27.5 秒、
+  // 全量 2~11 分钟）。而「点开一只股票看深度分析 → 返回策略扫描」也算一次打开，
+  // 来回看几只股票就等于连续跑了好几遍全量扫描 —— 这是「一直在扫描、CPU 高占用」
+  // 的主因，比重复点按钮严重得多。上次结果本来就落盘在 data/scan_results.json，
+  // 读它是一瞬间的事，没有任何理由为了首屏去重算。
+  function showStatus(text) {
+    var st = document.getElementById('scanStatus');
+    if (st) st.textContent = text;
+  }
+
+  function loadPrevious() {
+    return Promise.all([
+      fetch('/api/sequoia/api/results')
+        .then(function (r) { return r.json(); })
+        .catch(function () { return null; }),
+      fetch('/api/sequoia/api/backtest/results')
+        .then(function (r) { return r.json(); })
+        .catch(function () { return null; })
+    ]).then(function (arr) {
+      var res = arr[0], bt = arr[1];
+      if (res === null) {
+        showStatus('策略引擎未连接：请确认 8791 服务已启动');
+        return;
+      }
+      if (res && Array.isArray(res.strategies) && res.strategies.length) {
+        applyScan(res);
+        showStatus('显示上次结果 · ' + (res.time || '—') +
+                   ' · 共命中 ' + (res.total || 0) + ' 只（点「开始扫描」可刷新）');
+      } else {
+        showStatus('暂无扫描记录，点「开始扫描」跑一次');
+      }
+      // 回测列是另一份产物，不恢复的话返回后胜率/收益会变成「—」
+      if (bt && Array.isArray(bt.strategies) && bt.strategies.length &&
+          bt.strategies[0].samples != null) {
+        lastBtTime = bt.time;
+        applyBacktest(bt);
+      }
+    });
+  }
+
+  // 初始化：拉元信息（失败用兜底），再恢复上次结果
   fetch('/api/sequoia/api/strategies')
     .then(function (r) { return r.json(); })
     .then(function (list) {
       if (Array.isArray(list) && list.length) STRATS = list; else STRATS = FALLBACK;
       renderBoards();
-      // 自动跑一次全扫描，首屏就有数据
-      scanAll();
+      return loadPrevious();
     })
-    .catch(function () { STRATS = FALLBACK; renderBoards(); scanAll(); });
+    .catch(function () {
+      STRATS = FALLBACK;
+      renderBoards();
+      showStatus('策略引擎未连接：请确认 8791 服务已启动');
+    });
 </script>
 </body>
 </html>
