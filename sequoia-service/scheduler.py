@@ -76,11 +76,15 @@ ATTEMPT_GAP_SEC = 30
 # 30 秒一retry 会在半小时内把磁盘和 CPU 烧干净，日志也没法看。
 FAIL_RETRY_GAP_SEC = 600
 # 增量同步硬超时。切表后走 baostock 配对增量（每票 2 次请求、单进程串行节流）。
-# 实测（2026-11-23，隔离库 20 票真跑）：0.93s/票 → 全市场 5030 票约 78 分钟。
-# 所以给到 150 分钟：**超时比等更危险** —— 超时会把「已经写了一部分」的增量截断，
-# 而 `_tick` 判定「今天已跑过 sync」当天不会重跑，等于人为造出「计算价表落后」，
-# 因子重算被追平门禁挡住却没人知道。宁可多等一小时，也不要卡在半路。
-SYNC_TIMEOUT = 60 * 150
+#
+# 隔离库 20 票实测 0.93s/票是**乐观值**，全市场尾部明显降速：
+#   · 2026-11-24 全量实跑 5030 只 = 126 分钟（1.5s/票）；
+#   · 2026-11-25 在 150 分钟时被掐断在 4600/5030（1.96s/票），需要约 165 分钟。
+# 150 分钟不够。放宽到 240 分钟：上限仍在（防卡死），但不再把正常慢跑误杀成中断。
+#
+# 另一个更重要的修正是 _record_sync_done()：失败/超时**不再**写 last_sync_date，
+# 否则当天永远不会续跑，页面挂「增量疑似中断 199 分钟」，因子门禁也一直不放行。
+SYNC_TIMEOUT = 60 * 240
 # 情绪采集：上游全量抓 4 平台 × 30 板块，正常 5~12 分钟；35 分钟到点必停。
 # 比 tools/sentiment_update.py 自己的 1800 秒再宽 5 分钟 —— 让"上游超时"由内层先记成
 # timeout=True（带 stderr 尾巴），而不是外层 kill 掉一个还在正常等内层记录的子进程。
@@ -431,8 +435,9 @@ class Scheduler:
         if self.cfg.get("catch_up") and st.get("catch_up_done") != today:
             st["catch_up_done"] = today
             _save_state(st)
-            if sync_due and st.get("last_sync_date") != today:
-                _log("启动补跑：今日增量尚未执行，立即开始")
+            if (sync_due and st.get("last_sync_date") != today
+                    and not self._sync_backoff(now)):
+                _log("启动补跑：今日增量尚未完成，立即续跑")
                 self.run_sync()
             if scan_due and st.get("last_scan_date") != today:
                 _log("启动补跑：今日扫描尚未执行，立即开始")
@@ -443,7 +448,8 @@ class Scheduler:
                 _log("启动补跑：今日情绪采集尚未执行，立即开始")
                 self.run_sentiment()
 
-        if sync_due and st.get("last_sync_date") != today and not self.busy["sync"]:
+        if (sync_due and st.get("last_sync_date") != today and not self.busy["sync"]
+                and not self._sync_backoff(now)):
             self.run_sync()
         if scan_due and st.get("last_scan_date") != today and not self.busy["scan"]:
             self.run_scan()
@@ -498,7 +504,7 @@ class Scheduler:
         except subprocess.TimeoutExpired:
             self.last_error = "增量同步超时（%d 分钟）" % (SYNC_TIMEOUT // 60)
             _log(self.last_error)
-            self.state["last_sync_date"] = _today()
+            # 同 _record_sync_done：超时不算「今天已完成」，保留旧日期让断点续跑能救回来
             self.state["last_sync_at"] = _now().isoformat(timespec="seconds")
             self.state["last_sync_ok"] = False
             self.state["last_sync_cost"] = round(time.time() - t0)
@@ -508,7 +514,6 @@ class Scheduler:
         except Exception as e:                      # noqa: BLE001
             self.last_error = str(e)
             _log("增量同步异常：%s" % e)
-            self.state["last_sync_date"] = _today()
             self.state["last_sync_at"] = _now().isoformat(timespec="seconds")
             self.state["last_sync_ok"] = False
             self.state["last_sync_error"] = str(e)[:400]
@@ -530,9 +535,35 @@ class Scheduler:
         _save_state(self.state)
         return {"ok": False, "message": message, "refused": True}
 
+    def _sync_backoff(self, now=None):
+        """增量失败后的重试冷却：15 分钟内不重复起子进程。
+
+        超时/rc≠0 时我们故意**不**写 `last_sync_date`，让下一 tick 能靠断点续传
+        补完剩下的票；但 `_tick` 每 30 秒跑一次，没有冷却就会每半分钟撞一次
+        baostock，反而把额度打光。15 分钟是「允许当天续跑」与「不轰炸上游」的平衡。
+        """
+        if self.state.get("last_sync_ok") is not False:
+            return False
+        ts = self.state.get("last_sync_at")
+        if not ts:
+            return False
+        try:
+            t = datetime.fromisoformat(ts)
+        except (TypeError, ValueError):
+            return False
+        return ((now or _now()) - t).total_seconds() < 15 * 60
+
     def _record_sync_done(self, *, ok, tail, t0, extra=None):
-        """把一次增量的结果落进 state（sync 三条路共用同一套键）。"""
-        self.state["last_sync_date"] = _today()
+        """把一次增量的结果落进 state（sync 三条路共用同一套键）。
+
+        2026-11-25 实测：baostock 全量跑到 4600/5030 被 150 分钟超时截断，
+        旧实现连失败也写 `last_sync_date=today` → 调度器认定「今天干完了」，
+        当天再也不续跑；因子门禁看到 last_sync_ok=false 直接拦住，页面挂着
+        「增量疑似中断（199 分钟无进展）」。失败必须留下可被下一 tick 续跑的口子。
+        """
+        # 只有真正成功才标记「今天已完成」；失败/超时保留旧日期。
+        if ok:
+            self.state["last_sync_date"] = _today()
         self.state["last_sync_at"] = _now().isoformat(timespec="seconds")
         self.state["last_sync_ok"] = ok
         self.state["last_sync_cost"] = round(time.time() - t0)
